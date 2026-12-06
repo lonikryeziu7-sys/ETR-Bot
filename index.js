@@ -65,6 +65,29 @@ const CONFIRM_NO_EMOJIS = new Set(["✖️", "✖", "❌"]);
 const DEFAULT_YES_REACTION = "✔️";
 const DEFAULT_NO_REACTION = "✖️";
 
+const RESULT_PIXEL_COORDS = {
+  date: { xRatio: 0.965, yRatio: 0.042, fontSizeRatio: 0.025, align: "right" },
+  leftCol: {
+    startYRatio: 0.233,
+    endYRatio: 0.822,
+    teamXRatio: 0.068,
+    wwcdXRatio: 0.302,
+    placeXRatio: 0.358,
+    killsXRatio: 0.418,
+    totalXRatio: 0.478,
+    fontSizeRatio: 0.019,
+  },
+  rightCol: {
+    startYRatio: 0.233,
+    endYRatio: 0.822,
+    teamXRatio: 0.565,
+    placeXRatio: 0.785,
+    killsXRatio: 0.855,
+    totalXRatio: 0.928,
+    fontSizeRatio: 0.019,
+  },
+};
+
 const pendingInputSessions = new Map();
 const menuViewByMessage = new Map();
 const activeConfirmMessages = new Set();
@@ -153,6 +176,30 @@ function isValidTimeZone(tz) {
   } catch {
     return false;
   }
+}
+
+function getCurrentHHMMInTimeZone(tz) {
+  const safeTz = isValidTimeZone(tz) ? tz.trim() : "UTC";
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone: safeTz,
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(new Date());
+}
+
+function isWithinScheduleWindow(openTime, closeTime, tz) {
+  const hasOpen = isValidTimeHHMM(openTime);
+  const hasClose = isValidTimeHHMM(closeTime);
+  if (!hasOpen && !hasClose) return null;
+
+  const now = getCurrentHHMMInTimeZone(tz);
+  const o = hasOpen ? openTime.trim() : "00:00";
+  const c = hasClose ? closeTime.trim() : "23:59";
+
+  if (o === c) return true;
+  if (o < c) return now >= o && now < c;
+  return now >= o || now < c;
 }
 
 function extractId(input) {
@@ -306,7 +353,6 @@ function normalizeConfig(raw) {
       typeof safeRaw.resultsChannelId === "string"
         ? safeRaw.resultsChannelId.trim()
         : "",
-    sheetUrl: typeof safeRaw.sheetUrl === "string" ? safeRaw.sheetUrl.trim() : "",
     resultFontColor:
       typeof safeRaw.resultFontColor === "string" &&
       safeRaw.resultFontColor.trim()
@@ -690,9 +736,9 @@ function buildReactionConfigEmbed(cfg, view = "main") {
         `3️⃣ **Channels**\nStaff, Slots, Logo, Results, Waitlist (${cfg.waitlistChannelId ? `<#${cfg.waitlistChannelId}>` : "Default"})\n\n` +
         `4️⃣ **Scrim Days & Time (${cfg.timezone})**\nCurrent: \`${formatScheduleLabel(cfg)}\`\n\n` +
         `5️⃣ **Messages**\nCustomize open/close registration & confirmation messages\n\n` +
-        `6️⃣ **Waitlist & Role**\nStatus: \`${cfg.waitlistEnabled ? `ON (${cfg.waitlist.length})` : "OFF"}\` • WL Role: ${cfg.waitlistRoleId ? `<@&${cfg.waitlistRoleId}>` : "Not set"}\n\n` +
+        `6️⃣ **Waitlist**\nStatus: \`${cfg.waitlistEnabled ? `ON (${cfg.waitlist.length})` : "OFF"}\`\n\n` +
         `7️⃣ **Result & Slot Emojis**\nFont: \`${cfg.resultFontColor}\` • Custom Slot Emojis: \`${customEmojiCount}\`\n\n` +
-        `8️⃣ **Set Waitlist Role**\nReact with 8️⃣ to set role for waitlisted teams\n\n` +
+        `8️⃣ **Waitlist Role**\nRole: ${cfg.waitlistRoleId ? `<@&${cfg.waitlistRoleId}>` : "Not set"}\n\n` +
         `9️⃣ **Reset Slots**\nClear all claimed slots & waitlist\n\n` +
         `🔟 **Publish / Sync Slots**\nPost or update plain-text slots & waitlist board`
     )
@@ -927,34 +973,27 @@ function parseLogoMessage(content) {
   };
 }
 
-function getResultsRowCoords(slotNumber, width, height) {
+function getResultsRowPixels(slotNumber, width, height) {
   const isRightCol = slotNumber > 10;
   const zeroBasedIndex = isRightCol ? slotNumber - 11 : slotNumber - 1;
-  const totalRowsInCol = 10;
+  const rowsInCol = 10;
+  const col = isRightCol
+    ? RESULT_PIXEL_COORDS.rightCol
+    : RESULT_PIXEL_COORDS.leftCol;
 
-  const topY = height * 0.255;
-  const bottomY = height * 0.785;
-  const stepY = (bottomY - topY) / (totalRowsInCol - 1);
-  const y = topY + zeroBasedIndex * stepY;
-
-  if (!isRightCol) {
-    return {
-      teamX: width * 0.085,
-      wwcdX: width * 0.305,
-      placeX: width * 0.365,
-      killsX: width * 0.425,
-      totalX: width * 0.485,
-      y,
-    };
-  }
+  const startY = height * col.startYRatio;
+  const endY = height * col.endYRatio;
+  const stepY = (endY - startY) / (rowsInCol - 1);
 
   return {
-    teamX: width * 0.575,
-    wwcdX: width * 0.795,
-    placeX: width * 0.855,
-    killsX: width * 0.915,
-    totalX: width * 0.968,
-    y,
+    isRightCol,
+    teamX: Math.round(width * col.teamXRatio),
+    wwcdX: col.wwcdXRatio ? Math.round(width * col.wwcdXRatio) : null,
+    placeX: Math.round(width * col.placeXRatio),
+    killsX: Math.round(width * col.killsXRatio),
+    totalX: Math.round(width * col.totalXRatio),
+    y: Math.round(startY + zeroBasedIndex * stepY),
+    fontSize: Math.max(14, Math.round(height * col.fontSizeRatio)),
   };
 }
 
@@ -977,44 +1016,58 @@ async function generateResultsImage(cfg, rowsData) {
     year: "numeric",
   }).format(new Date());
 
+  const fontColor = cfg.resultFontColor || "#141414";
+
   ctx.save();
-  ctx.fillStyle = cfg.resultFontColor || "#141414";
-  ctx.font = `bold ${Math.round(image.height * 0.026)}px sans-serif`;
-  ctx.textAlign = "right";
+  ctx.fillStyle = fontColor;
+  ctx.font = `bold ${Math.round(
+    image.height * RESULT_PIXEL_COORDS.date.fontSizeRatio
+  )}px sans-serif`;
+  ctx.textAlign = RESULT_PIXEL_COORDS.date.align || "right";
   ctx.textBaseline = "middle";
-  ctx.fillText(dateStr, image.width * 0.975, image.height * 0.045);
+  ctx.fillText(
+    dateStr,
+    Math.round(image.width * RESULT_PIXEL_COORDS.date.xRatio),
+    Math.round(image.height * RESULT_PIXEL_COORDS.date.yRatio)
+  );
   ctx.restore();
 
   for (const item of rowsData) {
     if (!item || !item.team || item.slot < 1 || item.slot > 20) continue;
-    const coords = getResultsRowCoords(item.slot, image.width, image.height);
-    const fontSize = Math.max(14, Math.round(image.height * 0.021));
+    const px = getResultsRowPixels(item.slot, image.width, image.height);
 
     ctx.save();
-    ctx.font = `bold ${fontSize}px sans-serif`;
+    ctx.fillStyle = fontColor;
+    ctx.font = `bold ${px.fontSize}px sans-serif`;
     ctx.textBaseline = "middle";
 
-    ctx.fillStyle = cfg.resultFontColor || "#141414";
     ctx.textAlign = "left";
     const cleanTeam = String(item.team)
       .replace(/^\[[^\]]+\]\s*/, "")
+      .trim()
       .toUpperCase();
-    ctx.fillText(cleanTeam, coords.teamX, coords.y);
+    ctx.fillText(cleanTeam, px.teamX, px.y);
 
-    if (Number(item.wwcd) > 0) {
+    if (!px.isRightCol && px.wwcdX && Number(item.wwcd) > 0) {
       ctx.textAlign = "center";
-      ctx.fillText("WWCD", coords.wwcdX, coords.y);
+      ctx.fillStyle = "#d97706";
+      ctx.fillText(
+        Number(item.wwcd) > 1 ? `WWCD x${item.wwcd}` : "WWCD",
+        px.wwcdX,
+        px.y
+      );
+      ctx.fillStyle = fontColor;
     }
 
     ctx.textAlign = "center";
     if (item.place !== undefined && item.place !== null) {
-      ctx.fillText(String(item.place), coords.placeX, coords.y);
+      ctx.fillText(String(item.place), px.placeX, px.y);
     }
     if (item.kills !== undefined && item.kills !== null) {
-      ctx.fillText(String(item.kills), coords.killsX, coords.y);
+      ctx.fillText(String(item.kills), px.killsX, px.y);
     }
     if (item.total !== undefined && item.total !== null) {
-      ctx.fillText(String(item.total), coords.totalX, coords.y);
+      ctx.fillText(String(item.total), px.totalX, px.y);
     }
 
     ctx.restore();
@@ -1037,7 +1090,7 @@ function updateScoresFromOcr(cfg, ocrText) {
       .toLowerCase();
     const teamClean = (s.team || "").trim().toLowerCase();
 
-    const matchedLine = rawLines.find(
+    const lineIdx = rawLines.findIndex(
       (line) =>
         (tagClean &&
           tagClean.length >= 2 &&
@@ -1047,13 +1100,23 @@ function updateScoresFromOcr(cfg, ocrText) {
           line.toLowerCase().includes(teamClean))
     );
 
-    if (matchedLine) {
-      const nums = (matchedLine.match(/\d+/g) || []).map(Number);
-      if (nums.length >= 1) {
-        const killsVal = nums.length >= 2 ? nums[nums.length - 2] : 0;
-        const ptsVal = nums[nums.length - 1];
-        s.kills += killsVal;
-        s.total += ptsVal;
+    if (lineIdx !== -1) {
+      const combinedSnippet = `${rawLines[lineIdx]} ${rawLines[lineIdx + 1] || ""}`;
+      const nums = (combinedSnippet.match(/\d+/g) || []).map(Number);
+
+      if (nums.length >= 3) {
+        s.place = nums[nums.length - 3];
+        s.kills = nums[nums.length - 2];
+        s.total = nums[nums.length - 1];
+      } else if (nums.length === 2) {
+        s.kills = nums[0];
+        s.total = nums[1];
+      } else if (nums.length === 1) {
+        s.total = nums[0];
+      }
+
+      if (/wwcd|chicken|winner/i.test(combinedSnippet)) {
+        s.wwcd = Math.max(1, s.wwcd + 1);
       }
     }
   }
@@ -1630,9 +1693,7 @@ client.on("messageCreate", async (message) => {
     const slotNum = parseInt(args[0], 10);
     const rawEmoji = args.slice(1).join(" ").trim();
     if (isNaN(slotNum) || slotNum < 1 || slotNum > 100 || !rawEmoji) {
-      return message.reply(
-        "Usage: `!set-slot-emoji <slotNum> <:emoji:ID>`"
-      );
+      return message.reply("Usage: `!set-slot-emoji <slotNum> <:emoji:ID>`");
     }
     const formattedEmoji = normalizeCustomEmojiToken(rawEmoji, message.guild);
     let cfg = loadConfig();
@@ -1656,7 +1717,10 @@ client.on("messageCreate", async (message) => {
     let cfg = loadConfig();
     args.forEach((tok, idx) => {
       const slotNum = cfg.startSlot + idx;
-      cfg.slotEmojis[String(slotNum)] = normalizeCustomEmojiToken(tok, message.guild);
+      cfg.slotEmojis[String(slotNum)] = normalizeCustomEmojiToken(
+        tok,
+        message.guild
+      );
     });
     cfg = saveConfig(cfg);
     await syncSlotsBoard(message.guild, cfg, message.channel);
@@ -1673,7 +1737,9 @@ client.on("messageCreate", async (message) => {
     cfg.slotEmojis = {};
     cfg = saveConfig(cfg);
     await syncSlotsBoard(message.guild, cfg, message.channel);
-    return message.reply("✅ Cleared custom slot emojis (back to default numbers).");
+    return message.reply(
+      "✅ Cleared custom slot emojis (back to default numbers)."
+    );
   }
 
   if (command === "set-vip") {
