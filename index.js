@@ -2,8 +2,6 @@ require("dotenv").config();
 const fs = require("fs");
 const path = require("path");
 const http = require("http");
-const Tesseract = require("tesseract.js");
-const { createCanvas, loadImage } = require("@napi-rs/canvas");
 const {
   Client,
   GatewayIntentBits,
@@ -14,6 +12,21 @@ const {
   ChannelType,
   PermissionsBitField,
 } = require("discord.js");
+
+// Optional modules loaded safely so deploy never crashes if omitted in package.json
+let Tesseract = null;
+try {
+  Tesseract = require("tesseract.js");
+} catch {
+  Tesseract = null;
+}
+
+let CanvasLib = null;
+try {
+  CanvasLib = require("@napi-rs/canvas");
+} catch {
+  CanvasLib = null;
+}
 
 const client = new Client({
   intents: [
@@ -28,14 +41,12 @@ const PREFIX = "!";
 const CONFIG_PATH = path.join(__dirname, "scrim-config.json");
 const TEMPLATE_PATH = path.join(__dirname, "template.png");
 
-// Circled number emojis 1..24
 const CIRCLED_NUMBERS = [
   "①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩",
   "⑪", "⑫", "⑬", "⑭", "⑮", "⑯", "⑰", "⑱", "⑲", "⑳",
   "㉑", "㉒", "㉓", "㉔",
 ];
 
-// Bold Sans-Serif Unicode map for confirmed team letters
 const BOLD_SANS_MAP = {
   A: "𝗔", B: "𝗕", C: "𝗖", D: "𝗗", E: "𝗘", F: "𝗙", G: "𝗚", H: "𝗛", I: "𝗜",
   J: "𝗝", K: "𝗞", L: "𝗟", M: "𝗠", N: "𝗡", O: "𝗢", P: "𝗣", Q: "𝗤", R: "𝗥",
@@ -125,12 +136,17 @@ function extractId(input) {
 }
 
 function normalizeConfig(raw) {
+  const safeRaw = raw && typeof raw === "object" ? raw : {};
   const maxSlots =
-    Number.isInteger(raw.maxSlots) && raw.maxSlots >= 1 && raw.maxSlots <= 100
-      ? raw.maxSlots
+    Number.isInteger(safeRaw.maxSlots) &&
+    safeRaw.maxSlots >= 1 &&
+    safeRaw.maxSlots <= 100
+      ? safeRaw.maxSlots
       : 24;
 
-  let slots = Array.isArray(raw.slots) ? raw.slots.slice(0, maxSlots) : [];
+  let slots = Array.isArray(safeRaw.slots)
+    ? safeRaw.slots.slice(0, maxSlots)
+    : [];
   if (slots.length < maxSlots) {
     for (let i = slots.length + 1; i <= maxSlots; i++) {
       slots.push({
@@ -158,8 +174,8 @@ function normalizeConfig(raw) {
     total: Number.isFinite(Number(s?.total)) ? Number(s.total) : 0,
   }));
 
-  const waitlist = Array.isArray(raw.waitlist)
-    ? raw.waitlist
+  const waitlist = Array.isArray(safeRaw.waitlist)
+    ? safeRaw.waitlist
         .filter((w) => w && (w.team || w.userId))
         .map((w) => ({
           team: typeof w.team === "string" ? w.team : "",
@@ -169,64 +185,80 @@ function normalizeConfig(raw) {
     : [];
 
   const logos =
-    raw.logos && typeof raw.logos === "object" && !Array.isArray(raw.logos)
-      ? raw.logos
+    safeRaw.logos &&
+    typeof safeRaw.logos === "object" &&
+    !Array.isArray(safeRaw.logos)
+      ? safeRaw.logos
       : {};
 
   const resultsByMatch =
-    raw.resultsByMatch &&
-    typeof raw.resultsByMatch === "object" &&
-    !Array.isArray(raw.resultsByMatch)
-      ? raw.resultsByMatch
+    safeRaw.resultsByMatch &&
+    typeof safeRaw.resultsByMatch === "object" &&
+    !Array.isArray(safeRaw.resultsByMatch)
+      ? safeRaw.resultsByMatch
       : {};
 
   const acceptedCount = slots.filter((s) => Boolean(s.team || s.userId)).length;
 
   return {
-    enabled: typeof raw.enabled === "boolean" ? raw.enabled : true,
+    enabled: typeof safeRaw.enabled === "boolean" ? safeRaw.enabled : true,
     waitlistEnabled:
-      typeof raw.waitlistEnabled === "boolean" ? raw.waitlistEnabled : true,
+      typeof safeRaw.waitlistEnabled === "boolean"
+        ? safeRaw.waitlistEnabled
+        : true,
     openTime:
-      typeof raw.openTime === "string" && isValidTimeHHMM(raw.openTime)
-        ? raw.openTime.trim()
+      typeof safeRaw.openTime === "string" && isValidTimeHHMM(safeRaw.openTime)
+        ? safeRaw.openTime.trim()
         : "",
     closeTime:
-      typeof raw.closeTime === "string" && isValidTimeHHMM(raw.closeTime)
-        ? raw.closeTime.trim()
+      typeof safeRaw.closeTime === "string" && isValidTimeHHMM(safeRaw.closeTime)
+        ? safeRaw.closeTime.trim()
         : "",
     timezone:
-      typeof raw.timezone === "string" && isValidTimeZone(raw.timezone)
-        ? raw.timezone.trim()
+      typeof safeRaw.timezone === "string" && isValidTimeZone(safeRaw.timezone)
+        ? safeRaw.timezone.trim()
         : "Europe/Berlin",
     title:
-      typeof raw.title === "string" && raw.title.trim()
-        ? raw.title.trim()
+      typeof safeRaw.title === "string" && safeRaw.title.trim()
+        ? safeRaw.title.trim()
         : "Scrims",
     maxSlots,
     acceptedCount,
-    roleId: typeof raw.roleId === "string" ? raw.roleId.trim() : "",
+    roleId: typeof safeRaw.roleId === "string" ? safeRaw.roleId.trim() : "",
     staffChannelId:
-      typeof raw.staffChannelId === "string" ? raw.staffChannelId.trim() : "",
+      typeof safeRaw.staffChannelId === "string"
+        ? safeRaw.staffChannelId.trim()
+        : "",
     slotsChannelId:
-      typeof raw.slotsChannelId === "string" ? raw.slotsChannelId.trim() : "",
+      typeof safeRaw.slotsChannelId === "string"
+        ? safeRaw.slotsChannelId.trim()
+        : "",
     logoChannelId:
-      typeof raw.logoChannelId === "string" ? raw.logoChannelId.trim() : "",
+      typeof safeRaw.logoChannelId === "string"
+        ? safeRaw.logoChannelId.trim()
+        : "",
     resultsChannelId:
-      typeof raw.resultsChannelId === "string" ? raw.resultsChannelId.trim() : "",
+      typeof safeRaw.resultsChannelId === "string"
+        ? safeRaw.resultsChannelId.trim()
+        : "",
     slotsMessageId:
-      typeof raw.slotsMessageId === "string" ? raw.slotsMessageId.trim() : "",
-    openMsg: typeof raw.openMsg === "string" ? raw.openMsg : "",
-    closeMsg: typeof raw.closeMsg === "string" ? raw.closeMsg : "",
+      typeof safeRaw.slotsMessageId === "string"
+        ? safeRaw.slotsMessageId.trim()
+        : "",
+    openMsg: typeof safeRaw.openMsg === "string" ? safeRaw.openMsg : "",
+    closeMsg: typeof safeRaw.closeMsg === "string" ? safeRaw.closeMsg : "",
     confirmOpenMsg:
-      typeof raw.confirmOpenMsg === "string" ? raw.confirmOpenMsg : "",
+      typeof safeRaw.confirmOpenMsg === "string" ? safeRaw.confirmOpenMsg : "",
     confirmCloseMsg:
-      typeof raw.confirmCloseMsg === "string" ? raw.confirmCloseMsg : "",
-    confirmActive: Boolean(raw.confirmActive),
+      typeof safeRaw.confirmCloseMsg === "string"
+        ? safeRaw.confirmCloseMsg
+        : "",
+    confirmActive: Boolean(safeRaw.confirmActive),
     confirmDeadline:
-      typeof raw.confirmDeadline === "number" ? raw.confirmDeadline : 0,
+      typeof safeRaw.confirmDeadline === "number" ? safeRaw.confirmDeadline : 0,
     confirmMinutes:
-      typeof raw.confirmMinutes === "number" && raw.confirmMinutes > 0
-        ? raw.confirmMinutes
+      typeof safeRaw.confirmMinutes === "number" && safeRaw.confirmMinutes > 0
+        ? safeRaw.confirmMinutes
         : 15,
     slots,
     waitlist,
@@ -332,7 +364,6 @@ function formatSlotEntryText(s) {
   return `${displayTeam} ${userPart}`.trim();
 }
 
-// Plain-text slots list (NO embed)
 function buildSlotsPlainMessage(cfg) {
   const lines = [`__**${cfg.title} ${cfg.maxSlots} SLOT**__`, ""];
 
@@ -490,19 +521,9 @@ async function runScheduledCheck() {
     for (const guild of client.guilds.cache.values()) {
       cfg = await syncSlotsBoard(guild, cfg, null);
     }
-    console.log(
-      `[Schedule] Registrations automatically ${
-        windowState ? "OPENED" : "CLOSED"
-      } at ${getCurrentHHMMInTimeZone(cfg.timezone)} (${cfg.timezone})`
-    );
   }
 }
 
-// Parses strict %register format:
-// %register
-// Team Name
-// Team Tag
-// @manager
 function parseRegisterMessage(content) {
   const lines = content
     .split(/\r?\n/)
@@ -526,14 +547,9 @@ function parseRegisterMessage(content) {
 
   if (!teamName || !teamTag || !managerId) return null;
 
-  return {
-    teamName,
-    teamTag,
-    managerId,
-  };
+  return { teamName, teamTag, managerId };
 }
 
-// Parses %logo [teamName] [logo]
 function parseLogoMessage(content) {
   const lines = content
     .split(/\r?\n/)
@@ -572,7 +588,6 @@ function parseLogoMessage(content) {
   };
 }
 
-// Coordinates for 2-column overall results template (slots 1..10 left, 11..20 right)
 function getResultsRowCoords(slotNumber, width, height) {
   const isRightCol = slotNumber > 10;
   const zeroBasedIndex = isRightCol ? slotNumber - 11 : slotNumber - 1;
@@ -605,10 +620,11 @@ function getResultsRowCoords(slotNumber, width, height) {
 }
 
 async function generateResultsImage(cfg, rowsData) {
-  if (!fs.existsSync(TEMPLATE_PATH)) {
+  if (!CanvasLib || !fs.existsSync(TEMPLATE_PATH)) {
     return null;
   }
 
+  const { createCanvas, loadImage } = CanvasLib;
   const image = await loadImage(TEMPLATE_PATH);
   const canvas = createCanvas(image.width, image.height);
   const ctx = canvas.getContext("2d");
@@ -648,7 +664,7 @@ async function generateResultsImage(cfg, rowsData) {
 
     if (Number(item.wwcd) > 0) {
       ctx.textAlign = "center";
-      ctx.fillText("🍳", coords.wwcdX, coords.y);
+      ctx.fillText("WWCD", coords.wwcdX, coords.y);
     }
 
     ctx.textAlign = "center";
@@ -676,13 +692,20 @@ function updateScoresFromOcr(cfg, ocrText) {
 
   for (const s of cfg.slots) {
     if (!s.team && !s.tag) continue;
-    const tagClean = (s.tag || "").replace(/^\[|\]$/g, "").trim().toLowerCase();
+    const tagClean = (s.tag || "")
+      .replace(/^\[|\]$/g, "")
+      .trim()
+      .toLowerCase();
     const teamClean = (s.team || "").trim().toLowerCase();
 
     const matchedLine = rawLines.find(
       (line) =>
-        (tagClean && tagClean.length >= 2 && line.toLowerCase().includes(tagClean)) ||
-        (teamClean && teamClean.length >= 2 && line.toLowerCase().includes(teamClean))
+        (tagClean &&
+          tagClean.length >= 2 &&
+          line.toLowerCase().includes(tagClean)) ||
+        (teamClean &&
+          teamClean.length >= 2 &&
+          line.toLowerCase().includes(teamClean))
     );
 
     if (matchedLine) {
@@ -695,20 +718,6 @@ function updateScoresFromOcr(cfg, ocrText) {
       }
     }
   }
-
-  const ranked = cfg.slots
-    .filter((s) => s.team || s.tag)
-    .sort((a, b) => b.total - a.total || b.kills - a.kills)
-    .slice(0, 20);
-
-  return ranked.map((entry, idx) => ({
-    slot: idx + 1,
-    team: entry.team,
-    wwcd: entry.wwcd,
-    place: idx + 1,
-    kills: entry.kills,
-    total: entry.total,
-  }));
 }
 
 client.once("ready", () => {
@@ -727,7 +736,6 @@ client.on("messageCreate", async (message) => {
 
   const trimmedStart = message.content.trimStart();
 
-  // %logo command (get or set team logo)
   if (trimmedStart.toLowerCase().startsWith("%logo")) {
     const parsedLogo = parseLogoMessage(trimmedStart);
     if (!parsedLogo || !parsedLogo.teamName) {
@@ -754,7 +762,6 @@ client.on("messageCreate", async (message) => {
     return message.reply(`🛡️ **${parsedLogo.teamName}** logo:\n${foundLogo}`);
   }
 
-  // Strict %register registration format
   if (trimmedStart.toLowerCase().startsWith("%register")) {
     const parsed = parseRegisterMessage(trimmedStart);
     if (!parsed) {
@@ -826,7 +833,6 @@ client.on("messageCreate", async (message) => {
   const args = message.content.slice(PREFIX.length).trim().split(/ +/);
   const command = args.shift().toLowerCase();
 
-  // !set-score <slot 1-20> <wwcd> <kills> <total>
   if (command === "set-score") {
     if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
       return message.reply("You need `Manage Server` permission.");
@@ -865,7 +871,6 @@ client.on("messageCreate", async (message) => {
     );
   }
 
-  // !results [match] with optional attached screenshot(s)
   if (command === "results") {
     if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
       return message.reply("You need `Manage Server` permission.");
@@ -885,15 +890,23 @@ client.on("messageCreate", async (message) => {
     );
 
     if (imageAttachments.size > 0) {
-      let combinedOcr = "";
-      for (const att of imageAttachments.values()) {
-        const res = await Tesseract.recognize(att.url, "eng").catch(() => null);
-        if (res?.data?.text) {
-          combinedOcr += `\n${res.data.text}`;
+      if (!Tesseract) {
+        await message.channel.send(
+          "⚠️ `tesseract.js` is not installed. Use `!set-score <slot> <wwcd> <kills> <total>` to update scores."
+        );
+      } else {
+        let combinedOcr = "";
+        for (const att of imageAttachments.values()) {
+          const res = await Tesseract.recognize(att.url, "eng").catch(
+            () => null
+          );
+          if (res?.data?.text) {
+            combinedOcr += `\n${res.data.text}`;
+          }
         }
+        updateScoresFromOcr(cfg, combinedOcr);
+        cfg = saveConfig(cfg);
       }
-      updateScoresFromOcr(cfg, combinedOcr);
-      cfg = saveConfig(cfg);
     }
 
     const rowsData = cfg.slots
@@ -939,16 +952,16 @@ client.on("messageCreate", async (message) => {
         : "No teams found in slots.";
 
     await resultsCh.send({
-      content: `__**${cfg.title} — ${matchNum.toUpperCase()} RESULTS**__\n\n${textBoard}\n\n*(Add \`template.png\` in the bot folder to render directly onto your designer's table)*`.slice(
-        0,
-        2000
-      ),
+      content:
+        `__**${cfg.title} — ${matchNum.toUpperCase()} RESULTS**__\n\n${textBoard}`.slice(
+          0,
+          2000
+        ),
     });
 
     return statusMsg.edit(`✅ Results posted in ${resultsCh}.`);
   }
 
-  // !miss-[match] (e.g. !miss-2)
   const missMatch = /^miss-(\d+)$/.exec(command);
   if (missMatch) {
     if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
@@ -974,7 +987,6 @@ client.on("messageCreate", async (message) => {
     );
   }
 
-  // !open-@role or !close-@role
   const openRoleMatch = /^open-(.+)$/.exec(command);
   const closeRoleMatch = /^close-(.+)$/.exec(command);
 
@@ -1115,7 +1127,6 @@ client.on("messageCreate", async (message) => {
     });
   }
 
-  // !init -> command-only server/scrim config status
   if (command === "init") {
     if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
       return message.reply(
@@ -1775,5 +1786,10 @@ http
       `HTTP server listening on port ${process.env.PORT || 3000}`
     );
   });
+
+if (!process.env.DISCORD_TOKEN) {
+  console.error("Missing DISCORD_TOKEN environment variable.");
+  process.exit(1);
+}
 
 client.login(process.env.DISCORD_TOKEN);
