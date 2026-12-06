@@ -1,225 +1,4 @@
 require("dotenv").config();
-const http = require("http");
-const {
-  Client,
-  GatewayIntentBits,
-  EmbedBuilder,
-  ActionRowBuilder,
-  ButtonBuilder,
-  ButtonStyle,
-  ChannelType,
-  PermissionsBitField,
-} = require("discord.js");
-
-const client = new Client({
-  intents: [
-    GatewayIntentBits.Guilds,
-    GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.MessageContent,
-    GatewayIntentBits.GuildMembers,
-  ],
-});
-
-const PREFIX = "!";
-
-client.once("ready", () => {
-  console.log(`Boti u ndez me sukses si ${client.user.tag}`);
-});
-
-client.on("messageCreate", async (message) => {
-  if (message.author.bot || !message.guild || !message.content.startsWith(PREFIX)) return;
-
-  const args = message.content.slice(PREFIX.length).trim().split(/ +/);
-  const command = args.shift().toLowerCase();
-
-  // Komanda !ping
-  if (command === "ping") {
-    return message.reply(`Pong! Vonesa është **${client.ws.ping}ms**.`);
-  }
-
-  // Komanda !say <teksti>
-  if (command === "say") {
-    const text = args.join(" ");
-    if (!text) return message.reply("Shkruaj tekstin pas komandës, p.sh. `!say Përshëndetje!`");
-
-    const embed = new EmbedBuilder()
-      .setDescription(text)
-      .setColor(0x2b2d31)
-      .setFooter({ text: `Dërguar nga ${message.author.tag}` });
-
-    await message.delete().catch(() => {});
-    return message.channel.send({ embeds: [embed] });
-  }
-
-  // Komanda !clear <numri 1-100>
-  if (command === "clear") {
-    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageMessages)) {
-      return message.reply("Nuk ke leje (`Manage Messages`) për të fshirë mesazhe.");
-    }
-
-    const amount = parseInt(args[0], 10);
-    if (isNaN(amount) || amount < 1 || amount > 100) {
-      return message.reply("Vendos një numër nga **1** deri në **100**, p.sh. `!clear 10`.");
-    }
-
-    const deleted = await message.channel.bulkDelete(amount, true);
-    const reply = await message.channel.send(`U fshinë **${deleted.size}** mesazhe.`);
-    setTimeout(() => reply.delete().catch(() => {}), 4000);
-  }
-
-  // Komanda !kick @përdoruesi [arsyeja]
-  if (command === "kick") {
-    if (!message.member.permissions.has(PermissionsBitField.Flags.KickMembers)) {
-      return message.reply("Nuk ke leje (`Kick Members`) për këtë komandë.");
-    }
-
-    const target = message.mentions.members.first();
-    if (!target) return message.reply("Përmend një anëtar, p.sh. `!kick @user spam`.");
-    if (!target.kickable) return message.reply("Nuk mund ta nxjerr këtë anëtar (kontrollo rolet).");
-
-    const reason = args.slice(1).join(" ") || "Nuk u dha arsye";
-    await target.kick(reason);
-
-    const embed = new EmbedBuilder()
-      .setTitle("Anëtar i nxjerrë (Kick)")
-      .addFields(
-        { name: "Përdoruesi", value: target.user.tag, inline: true },
-        { name: "Moderatori", value: message.author.tag, inline: true },
-        { name: "Arsyeja", value: reason }
-      )
-      .setColor(0xf59e0b);
-
-    return message.channel.send({ embeds: [embed] });
-  }
-
-  // Komanda !ban @përdoruesi [arsyeja]
-  if (command === "ban") {
-    if (!message.member.permissions.has(PermissionsBitField.Flags.BanMembers)) {
-      return message.reply("Nuk ke leje (`Ban Members`) për këtë komandë.");
-    }
-
-    const target = message.mentions.members.first();
-    if (!target) return message.reply("Përmend një anëtar, p.sh. `!ban @user rregullat`.");
-    if (!target.bannable) return message.reply("Nuk mund t'i bëj ban këtij anëtari (kontrollo rolet).");
-
-    const reason = args.slice(1).join(" ") || "Nuk u dha arsye";
-    await target.ban({ reason });
-
-    const embed = new EmbedBuilder()
-      .setTitle("Anëtar i bllokuar (Ban)")
-      .addFields(
-        { name: "Përdoruesi", value: target.user.tag, inline: true },
-        { name: "Moderatori", value: message.author.tag, inline: true },
-        { name: "Arsyeja", value: reason }
-      )
-      .setColor(0xef4444);
-
-    return message.channel.send({ embeds: [embed] });
-  }
-
-  // Komanda !ticket-panel -> krijon panelin me buton për hapjen e ticket-it
-  if (command === "ticket-panel") {
-    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageChannels)) {
-      return message.reply("Nuk ke leje (`Manage Channels`) për të vendosur panelin e ticket-eve.");
-    }
-
-    const embed = new EmbedBuilder()
-      .setTitle("Qendra e Ndihmës / Tickets")
-      .setDescription("Kliko butonin më poshtë për të hapur një ticket privat me stafin.")
-      .setColor(0x5865f2);
-
-    const row = new ActionRowBuilder().addComponents(
-      new ButtonBuilder()
-        .setCustomId("open_ticket")
-        .setLabel("Hap Ticket")
-        .setStyle(ButtonStyle.Primary)
-    );
-
-    return message.channel.send({ embeds: [embed], components: [row] });
-  }
-});
-
-// Menaxhimi i klikimeve te butonat (Hapje & Mbyllje Ticket)
-client.on("interactionCreate", async (interaction) => {
-  if (!interaction.isButton() || !interaction.guild) return;
-
-  if (interaction.customId === "open_ticket") {
-    const channelName = `ticket-${interaction.user.username.toLowerCase().replace(/[^a-z0-9]/g, "")}`;
-    const existing = interaction.guild.channels.cache.find((c) => c.name === channelName);
-
-    if (existing) {
-      return interaction.reply({
-        content: `Ke tashmë një ticket të hapur: ${existing}`,
-        ephemeral: true,
-      });
-    }
-
-    const ticketChannel = await interaction.guild.channels.create({
-      name: channelName,
-      type: ChannelType.GuildText,
-      permissionOverwrites: [
-        {
-          id: interaction.guild.roles.everyone.id,
-          deny: [PermissionsBitField.Flags.ViewChannel],
-        },
-        {
-          id: interaction.user.id,
-          allow: [
-            PermissionsBitField.Flags.ViewChannel,
-            PermissionsBitField.Flags.SendMessages,
-            PermissionsBitField.Flags.ReadMessageHistory,
-          ],
-        },
-        {
-          id: client.user.id,
-          allow: [
-            PermissionsBitField.Flags.ViewChannel,
-            PermissionsBitField.Flags.SendMessages,
-            PermissionsBitField.Flags.ManageChannels,
-          ],
-        },
-      ],
-    });
-
-    const closeRow = new ActionRowBuilder().addComponents(
-      new ButtonBuilder()
-        .setCustomId("close_ticket")
-        .setLabel("Mbyll Ticket")
-        .setStyle(ButtonStyle.Danger)
-    );
-
-    await ticketChannel.send({
-      content: `Përshëndetje ${interaction.user}, stafi do të përgjigjet së shpejti.`,
-      components: [closeRow],
-    });
-
-    return interaction.reply({
-      content: `Ticket-i u hap: ${ticketChannel}`,
-      ephemeral: true,
-    });
-  }
-
-  if (interaction.customId === "close_ticket") {
-    await interaction.reply("Duke mbyllur ticket-in...");
-    setTimeout(() => {
-      interaction.channel.delete().catch(() => {});
-    }, 1500);
-  }
-});
-
-// Server i thjeshtë HTTP që Render ta mbajë Web Service aktiv
-http
-  .createServer((req, res) => {
-    res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-    res.end("ETR-Bot është aktiv!");
-  })
-  .listen(process.env.PORT || 3000, () => {
-    console.log(`HTTP server duke dëgjuar në portën ${process.env.PORT || 3000}`);
-    
-  });
-
-client.login(process.env.DISCORD_TOKEN);
-require("dotenv").config();
 const fs = require("fs");
 const path = require("path");
 const http = require("http");
@@ -249,7 +28,6 @@ const client = new Client({
 const PREFIX = "!";
 const CONFIG_PATH = path.join(__dirname, "scrim-config.json");
 
-// Ngarkon ose krijon konfigurimin e scrim-it
 function loadConfig() {
   if (!fs.existsSync(CONFIG_PATH)) {
     const defaultConfig = {
@@ -271,7 +49,9 @@ function saveConfig(cfg) {
 }
 
 function buildConfigEmbed(cfg) {
-  const roleText = cfg.roleId ? `<@&${cfg.roleId}> (\`${cfg.roleId}\`)` : "Nuk është vendosur";
+  const roleText = cfg.roleId
+    ? `<@&${cfg.roleId}> (\`${cfg.roleId}\`)`
+    : "Nuk është vendosur";
   const channelText = cfg.staffChannelId
     ? `<#${cfg.staffChannelId}> (\`${cfg.staffChannelId}\`)`
     : "Kanali aktual ku dërgohet aplikimi";
@@ -288,7 +68,11 @@ function buildConfigEmbed(cfg) {
         value: `**${cfg.acceptedCount} / ${cfg.maxSlots}**`,
         inline: true,
       },
-      { name: "Statusi", value: cfg.enabled ? "🟢 Hapur" : "🔴 Mbyllur", inline: true },
+      {
+        name: "Statusi",
+        value: cfg.enabled ? "🟢 Hapur" : "🔴 Mbyllur",
+        inline: true,
+      },
       { name: "Roli pas Pranimit", value: roleText, inline: false },
       { name: "Kanali i Aplikimeve (Staf)", value: channelText, inline: false }
     )
@@ -322,9 +106,17 @@ function buildApplyPanelEmbed(cfg) {
       "Kliko **Apliko për Scrim** dhe plotëso të dhënat e ekipit ose lojtarit.\nPasi të pranohesh nga stafi, roli jepet automatikisht."
     )
     .addFields(
-      { name: "Vendet e lira", value: `**${cfg.acceptedCount} / ${cfg.maxSlots}**`, inline: true },
+      {
+        name: "Vendet e lira",
+        value: `**${cfg.acceptedCount} / ${cfg.maxSlots}**`,
+        inline: true,
+      },
       { name: "Roli që jepet", value: roleText, inline: true },
-      { name: "Gjendja", value: cfg.enabled ? "✅ Hapur" : "⛔ Mbyllur", inline: true }
+      {
+        name: "Gjendja",
+        value: cfg.enabled ? "✅ Hapur" : "⛔ Mbyllur",
+        inline: true,
+      }
     )
     .setColor(cfg.enabled ? 0x10b981 : 0xef4444);
 }
@@ -335,7 +127,13 @@ client.once("ready", () => {
 });
 
 client.on("messageCreate", async (message) => {
-  if (message.author.bot || !message.guild || !message.content.startsWith(PREFIX)) return;
+  if (
+    message.author.bot ||
+    !message.guild ||
+    !message.content.startsWith(PREFIX)
+  ) {
+    return;
+  }
 
   const args = message.content.slice(PREFIX.length).trim().split(/ +/);
   const command = args.shift().toLowerCase();
@@ -348,7 +146,11 @@ client.on("messageCreate", async (message) => {
   // Komanda !say <teksti>
   if (command === "say") {
     const text = args.join(" ");
-    if (!text) return message.reply("Shkruaj tekstin pas komandës, p.sh. `!say Përshëndetje!`");
+    if (!text) {
+      return message.reply(
+        "Shkruaj tekstin pas komandës, p.sh. `!say Përshëndetje!`"
+      );
+    }
 
     const embed = new EmbedBuilder()
       .setDescription(text)
@@ -361,29 +163,47 @@ client.on("messageCreate", async (message) => {
 
   // Komanda !clear <numri 1-100>
   if (command === "clear") {
-    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageMessages)) {
-      return message.reply("Nuk ke leje (`Manage Messages`) për të fshirë mesazhe.");
+    if (
+      !message.member.permissions.has(PermissionsBitField.Flags.ManageMessages)
+    ) {
+      return message.reply(
+        "Nuk ke leje (`Manage Messages`) për të fshirë mesazhe."
+      );
     }
 
     const amount = parseInt(args[0], 10);
     if (isNaN(amount) || amount < 1 || amount > 100) {
-      return message.reply("Vendos një numër nga **1** deri në **100**, p.sh. `!clear 10`.");
+      return message.reply(
+        "Vendos një numër nga **1** deri në **100**, p.sh. `!clear 10`."
+      );
     }
 
     const deleted = await message.channel.bulkDelete(amount, true);
-    const reply = await message.channel.send(`U fshinë **${deleted.size}** mesazhe.`);
+    const reply = await message.channel.send(
+      `U fshinë **${deleted.size}** mesazhe.`
+    );
     setTimeout(() => reply.delete().catch(() => {}), 4000);
   }
 
   // Komanda !kick @përdoruesi [arsyeja]
   if (command === "kick") {
-    if (!message.member.permissions.has(PermissionsBitField.Flags.KickMembers)) {
-      return message.reply("Nuk ke leje (`Kick Members`) për këtë komandë.");
+    if (
+      !message.member.permissions.has(PermissionsBitField.Flags.KickMembers)
+    ) {
+      return message.reply(
+        "Nuk ke leje (`Kick Members`) për këtë komandë."
+      );
     }
 
     const target = message.mentions.members.first();
-    if (!target) return message.reply("Përmend një anëtar, p.sh. `!kick @user spam`.");
-    if (!target.kickable) return message.reply("Nuk mund ta nxjerr këtë anëtar (kontrollo rolet).");
+    if (!target) {
+      return message.reply("Përmend një anëtar, p.sh. `!kick @user spam`.");
+    }
+    if (!target.kickable) {
+      return message.reply(
+        "Nuk mund ta nxjerr këtë anëtar (kontrollo rolet)."
+      );
+    }
 
     const reason = args.slice(1).join(" ") || "Nuk u dha arsye";
     await target.kick(reason);
@@ -402,13 +222,25 @@ client.on("messageCreate", async (message) => {
 
   // Komanda !ban @përdoruesi [arsyeja]
   if (command === "ban") {
-    if (!message.member.permissions.has(PermissionsBitField.Flags.BanMembers)) {
-      return message.reply("Nuk ke leje (`Ban Members`) për këtë komandë.");
+    if (
+      !message.member.permissions.has(PermissionsBitField.Flags.BanMembers)
+    ) {
+      return message.reply(
+        "Nuk ke leje (`Ban Members`) për këtë komandë."
+      );
     }
 
     const target = message.mentions.members.first();
-    if (!target) return message.reply("Përmend një anëtar, p.sh. `!ban @user rregullat`.");
-    if (!target.bannable) return message.reply("Nuk mund t'i bëj ban këtij anëtari (kontrollo rolet).");
+    if (!target) {
+      return message.reply(
+        "Përmend një anëtar, p.sh. `!ban @user rregullat`."
+      );
+    }
+    if (!target.bannable) {
+      return message.reply(
+        "Nuk mund t'i bëj ban këtij anëtari (kontrollo rolet)."
+      );
+    }
 
     const reason = args.slice(1).join(" ") || "Nuk u dha arsye";
     await target.ban({ reason });
@@ -427,13 +259,19 @@ client.on("messageCreate", async (message) => {
 
   // Komanda !ticket-panel
   if (command === "ticket-panel") {
-    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageChannels)) {
-      return message.reply("Nuk ke leje (`Manage Channels`) për të vendosur panelin e ticket-eve.");
+    if (
+      !message.member.permissions.has(PermissionsBitField.Flags.ManageChannels)
+    ) {
+      return message.reply(
+        "Nuk ke leje (`Manage Channels`) për të vendosur panelin e ticket-eve."
+      );
     }
 
     const embed = new EmbedBuilder()
       .setTitle("Qendra e Ndihmës / Tickets")
-      .setDescription("Kliko butonin më poshtë për të hapur një ticket privat me stafin.")
+      .setDescription(
+        "Kliko butonin më poshtë për të hapur një ticket privat me stafin."
+      )
       .setColor(0x5865f2);
 
     const row = new ActionRowBuilder().addComponents(
@@ -446,10 +284,14 @@ client.on("messageCreate", async (message) => {
     return message.channel.send({ embeds: [embed], components: [row] });
   }
 
-  // Komanda !scrim-setup -> Paneli ku konfiguron rolin, slots dhe kanalin e stafit
+  // Komanda !scrim-setup
   if (command === "scrim-setup") {
-    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
-      return message.reply("Nuk ke leje (`Manage Server`) për të konfiguruar scrim-in.");
+    if (
+      !message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)
+    ) {
+      return message.reply(
+        "Nuk ke leje (`Manage Server`) për të konfiguruar scrim-in."
+      );
     }
 
     const cfg = loadConfig();
@@ -459,10 +301,14 @@ client.on("messageCreate", async (message) => {
     });
   }
 
-  // Komanda !scrim-panel -> Paneli publik ku aplikojnë lojtarët/skuadrat
+  // Komanda !scrim-panel
   if (command === "scrim-panel") {
-    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
-      return message.reply("Nuk ke leje (`Manage Server`) për të dërguar panelin e aplikimeve.");
+    if (
+      !message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)
+    ) {
+      return message.reply(
+        "Nuk ke leje (`Manage Server`) për të dërguar panelin e aplikimeve."
+      );
     }
 
     const cfg = loadConfig();
@@ -484,12 +330,15 @@ client.on("messageCreate", async (message) => {
 client.on("interactionCreate", async (interaction) => {
   if (!interaction.guild) return;
 
-  // --- BUTONAT ---
   if (interaction.isButton()) {
-    // 1) Tickets
+    // Tickets
     if (interaction.customId === "open_ticket") {
-      const channelName = `ticket-${interaction.user.username.toLowerCase().replace(/[^a-z0-9]/g, "")}`;
-      const existing = interaction.guild.channels.cache.find((c) => c.name === channelName);
+      const channelName = `ticket-${interaction.user.username
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, "")}`;
+      const existing = interaction.guild.channels.cache.find(
+        (c) => c.name === channelName
+      );
 
       if (existing) {
         return interaction.reply({
@@ -551,10 +400,17 @@ client.on("interactionCreate", async (interaction) => {
       return;
     }
 
-    // 2) Hap Modal-in e Konfigurimit të Scrim-it
+    // Modal konfigurimi scrim
     if (interaction.customId === "scrim_cfg_modal") {
-      if (!interaction.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
-        return interaction.reply({ content: "Nuk ke leje për këtë veprim.", ephemeral: true });
+      if (
+        !interaction.member.permissions.has(
+          PermissionsBitField.Flags.ManageGuild
+        )
+      ) {
+        return interaction.reply({
+          content: "Nuk ke leje për këtë veprim.",
+          ephemeral: true,
+        });
       }
 
       const cfg = loadConfig();
@@ -603,10 +459,17 @@ client.on("interactionCreate", async (interaction) => {
       return interaction.showModal(modal);
     }
 
-    // 3) Hap / Mbyll Scrim-in
+    // Hap / Mbyll scrim
     if (interaction.customId === "scrim_toggle") {
-      if (!interaction.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
-        return interaction.reply({ content: "Nuk ke leje për këtë veprim.", ephemeral: true });
+      if (
+        !interaction.member.permissions.has(
+          PermissionsBitField.Flags.ManageGuild
+        )
+      ) {
+        return interaction.reply({
+          content: "Nuk ke leje për këtë veprim.",
+          ephemeral: true,
+        });
       }
 
       const cfg = loadConfig();
@@ -620,10 +483,17 @@ client.on("interactionCreate", async (interaction) => {
       return;
     }
 
-    // 4) Reseto Slots
+    // Reseto slots
     if (interaction.customId === "scrim_reset_slots") {
-      if (!interaction.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
-        return interaction.reply({ content: "Nuk ke leje për këtë veprim.", ephemeral: true });
+      if (
+        !interaction.member.permissions.has(
+          PermissionsBitField.Flags.ManageGuild
+        )
+      ) {
+        return interaction.reply({
+          content: "Nuk ke leje për këtë veprim.",
+          ephemeral: true,
+        });
       }
 
       const cfg = loadConfig();
@@ -637,13 +507,14 @@ client.on("interactionCreate", async (interaction) => {
       return;
     }
 
-    // 5) Hap Modal-in e Aplikimit për Scrim
+    // Modal aplikimi scrim
     if (interaction.customId === "scrim_apply_modal") {
       const cfg = loadConfig();
 
       if (!cfg.enabled || cfg.acceptedCount >= cfg.maxSlots) {
         return interaction.reply({
-          content: "Aplikimet për këtë scrim janë të mbyllura ose plotësuar.",
+          content:
+            "Aplikimet për këtë scrim janë të mbyllura ose plotësuar.",
           ephemeral: true,
         });
       }
@@ -674,14 +545,19 @@ client.on("interactionCreate", async (interaction) => {
       return interaction.showModal(modal);
     }
 
-    // 6) Prano ose Refuzo aplikimin (format: scrim_accept_<userId> ose scrim_deny_<userId>)
+    // Prano / Refuzo aplikimin
     if (
       interaction.customId.startsWith("scrim_accept_") ||
       interaction.customId.startsWith("scrim_deny_")
     ) {
-      if (!interaction.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      if (
+        !interaction.member.permissions.has(
+          PermissionsBitField.Flags.ManageGuild
+        )
+      ) {
         return interaction.reply({
-          content: "Vetëm stafi me leje `Manage Server` mund të pranojë ose refuzojë aplikime.",
+          content:
+            "Vetëm stafi me leje `Manage Server` mund të pranojë ose refuzojë aplikime.",
           ephemeral: true,
         });
       }
@@ -690,12 +566,17 @@ client.on("interactionCreate", async (interaction) => {
       const applicantId = interaction.customId.split("_")[2];
       const cfg = loadConfig();
 
-      const member = await interaction.guild.members.fetch(applicantId).catch(() => null);
+      const member = await interaction.guild.members
+        .fetch(applicantId)
+        .catch(() => null);
 
       if (!isAccept) {
         const deniedEmbed = EmbedBuilder.from(interaction.message.embeds[0])
           .setColor(0xef4444)
-          .addFields({ name: "Vendimi", value: `❌ Refuzuar nga ${interaction.user}` });
+          .addFields({
+            name: "Vendimi",
+            value: `❌ Refuzuar nga ${interaction.user}`,
+          });
 
         return interaction.update({ embeds: [deniedEmbed], components: [] });
       }
@@ -757,14 +638,17 @@ client.on("interactionCreate", async (interaction) => {
     }
   }
 
-  // --- MODAL SUBMIT ---
   if (interaction.isModalSubmit()) {
-    // 1) Ruajtja e konfigurimit të scrim-it
     if (interaction.customId === "modal_scrim_config") {
       const title = interaction.fields.getTextInputValue("cfg_title").trim();
-      const slotsRaw = parseInt(interaction.fields.getTextInputValue("cfg_slots").trim(), 10);
+      const slotsRaw = parseInt(
+        interaction.fields.getTextInputValue("cfg_slots").trim(),
+        10
+      );
       const roleId = interaction.fields.getTextInputValue("cfg_role_id").trim();
-      const staffChannelId = interaction.fields.getTextInputValue("cfg_staff_channel").trim();
+      const staffChannelId = interaction.fields
+        .getTextInputValue("cfg_staff_channel")
+        .trim();
 
       if (isNaN(slotsRaw) || slotsRaw < 1 || slotsRaw > 200) {
         return interaction.reply({
@@ -795,21 +679,25 @@ client.on("interactionCreate", async (interaction) => {
       });
     }
 
-    // 2) Dërgimi i aplikimit te stafi
     if (interaction.customId === "modal_scrim_apply") {
       const cfg = loadConfig();
       const teamName = interaction.fields.getTextInputValue("apply_team").trim();
       const roster = interaction.fields.getTextInputValue("apply_roster").trim();
 
       const targetChannel =
-        (cfg.staffChannelId && interaction.guild.channels.cache.get(cfg.staffChannelId)) ||
+        (cfg.staffChannelId &&
+          interaction.guild.channels.cache.get(cfg.staffChannelId)) ||
         interaction.channel;
 
       const appEmbed = new EmbedBuilder()
         .setTitle(`📋 Aplikim i Ri — ${cfg.title}`)
         .addFields(
           { name: "Ekipi / Lojtari", value: `**${teamName}**`, inline: true },
-          { name: "Aplikuesi", value: `${interaction.user} (\`${interaction.user.id}\`)`, inline: true },
+          {
+            name: "Aplikuesi",
+            value: `${interaction.user} (\`${interaction.user.id}\`)`,
+            inline: true,
+          },
           { name: "Anëtarët / ID-të", value: roster, inline: false }
         )
         .setColor(0xf59e0b)
@@ -826,25 +714,29 @@ client.on("interactionCreate", async (interaction) => {
           .setStyle(ButtonStyle.Danger)
       );
 
-      await targetChannel.send({ embeds: [appEmbed], components: [decisionRow] });
+      await targetChannel.send({
+        embeds: [appEmbed],
+        components: [decisionRow],
+      });
 
       return interaction.reply({
-        content: "✅ Aplikimi yt u dërgua te stafi. Do të njoftohesh sapo të merret vendimi.",
+        content:
+          "✅ Aplikimi yt u dërgua te stafi. Do të njoftohesh sapo të merret vendimi.",
         ephemeral: true,
       });
     }
   }
 });
 
-// Server i thjeshtë HTTP që Render ta mbajë Web Service aktiv
 http
   .createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
     res.end("ETR-Bot është aktiv!");
   })
   .listen(process.env.PORT || 3000, () => {
-    console.log(`HTTP server duke dëgjuar në portën ${process.env.PORT || 3000}`);
+    console.log(
+      `HTTP server duke dëgjuar në portën ${process.env.PORT || 3000}`
+    );
   });
 
 client.login(process.env.DISCORD_TOKEN);
-
