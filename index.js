@@ -2,9 +2,12 @@ require("dotenv").config();
 const fs = require("fs");
 const path = require("path");
 const http = require("http");
+const Tesseract = require("tesseract.js");
+const { createCanvas, loadImage } = require("@napi-rs/canvas");
 const {
   Client,
   GatewayIntentBits,
+  AttachmentBuilder,
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
@@ -23,6 +26,7 @@ const client = new Client({
 
 const PREFIX = "!";
 const CONFIG_PATH = path.join(__dirname, "scrim-config.json");
+const TEMPLATE_PATH = path.join(__dirname, "template.png");
 
 // Circled number emojis 1..24
 const CIRCLED_NUMBERS = [
@@ -66,6 +70,10 @@ function buildEmptySlots(maxSlots) {
       tag: "",
       userId: "",
       confirmed: false,
+      wwcd: 0,
+      place: 0,
+      kills: 0,
+      total: 0,
     });
   }
   return slots;
@@ -125,7 +133,17 @@ function normalizeConfig(raw) {
   let slots = Array.isArray(raw.slots) ? raw.slots.slice(0, maxSlots) : [];
   if (slots.length < maxSlots) {
     for (let i = slots.length + 1; i <= maxSlots; i++) {
-      slots.push({ slot: i, team: "", tag: "", userId: "", confirmed: false });
+      slots.push({
+        slot: i,
+        team: "",
+        tag: "",
+        userId: "",
+        confirmed: false,
+        wwcd: 0,
+        place: 0,
+        kills: 0,
+        total: 0,
+      });
     }
   }
   slots = slots.map((s, idx) => ({
@@ -134,6 +152,10 @@ function normalizeConfig(raw) {
     tag: typeof s?.tag === "string" ? s.tag : "",
     userId: typeof s?.userId === "string" ? s.userId : "",
     confirmed: Boolean(s?.confirmed),
+    wwcd: Number.isFinite(Number(s?.wwcd)) ? Number(s.wwcd) : 0,
+    place: Number.isFinite(Number(s?.place)) ? Number(s.place) : 0,
+    kills: Number.isFinite(Number(s?.kills)) ? Number(s.kills) : 0,
+    total: Number.isFinite(Number(s?.total)) ? Number(s.total) : 0,
   }));
 
   const waitlist = Array.isArray(raw.waitlist)
@@ -149,6 +171,13 @@ function normalizeConfig(raw) {
   const logos =
     raw.logos && typeof raw.logos === "object" && !Array.isArray(raw.logos)
       ? raw.logos
+      : {};
+
+  const resultsByMatch =
+    raw.resultsByMatch &&
+    typeof raw.resultsByMatch === "object" &&
+    !Array.isArray(raw.resultsByMatch)
+      ? raw.resultsByMatch
       : {};
 
   const acceptedCount = slots.filter((s) => Boolean(s.team || s.userId)).length;
@@ -182,8 +211,16 @@ function normalizeConfig(raw) {
       typeof raw.slotsChannelId === "string" ? raw.slotsChannelId.trim() : "",
     logoChannelId:
       typeof raw.logoChannelId === "string" ? raw.logoChannelId.trim() : "",
+    resultsChannelId:
+      typeof raw.resultsChannelId === "string" ? raw.resultsChannelId.trim() : "",
     slotsMessageId:
       typeof raw.slotsMessageId === "string" ? raw.slotsMessageId.trim() : "",
+    openMsg: typeof raw.openMsg === "string" ? raw.openMsg : "",
+    closeMsg: typeof raw.closeMsg === "string" ? raw.closeMsg : "",
+    confirmOpenMsg:
+      typeof raw.confirmOpenMsg === "string" ? raw.confirmOpenMsg : "",
+    confirmCloseMsg:
+      typeof raw.confirmCloseMsg === "string" ? raw.confirmCloseMsg : "",
     confirmActive: Boolean(raw.confirmActive),
     confirmDeadline:
       typeof raw.confirmDeadline === "number" ? raw.confirmDeadline : 0,
@@ -194,6 +231,7 @@ function normalizeConfig(raw) {
     slots,
     waitlist,
     logos,
+    resultsByMatch,
   };
 }
 
@@ -211,13 +249,19 @@ function loadConfig() {
       staffChannelId: "",
       slotsChannelId: "",
       logoChannelId: "",
+      resultsChannelId: "",
       slotsMessageId: "",
+      openMsg: "",
+      closeMsg: "",
+      confirmOpenMsg: "",
+      confirmCloseMsg: "",
       confirmActive: false,
       confirmDeadline: 0,
       confirmMinutes: 15,
       slots: buildEmptySlots(24),
       waitlist: [],
       logos: {},
+      resultsByMatch: {},
     });
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(defaultConfig, null, 2));
     return defaultConfig;
@@ -239,6 +283,23 @@ function formatScheduleLabel(cfg) {
     return "Manual (No schedule set)";
   }
   return `${cfg.openTime || "00:00"} – ${cfg.closeTime || "23:59"} (${cfg.timezone})`;
+}
+
+function renderCustomTemplate(template, cfg, extra = {}) {
+  if (!template || !template.trim()) return "";
+  return template
+    .replace(/\{title\}/gi, cfg.title)
+    .replace(/\{slots\}/gi, `${cfg.acceptedCount}/${cfg.maxSlots}`)
+    .replace(/\{maxSlots\}/gi, String(cfg.maxSlots))
+    .replace(/\{role\}/gi, cfg.roleId ? `<@&${cfg.roleId}>` : "")
+    .replace(
+      /\{minutes\}/gi,
+      extra.minutes ? String(extra.minutes) : String(cfg.confirmMinutes)
+    )
+    .replace(
+      /\{deadline\}/gi,
+      extra.deadlineUnix ? `<t:${extra.deadlineUnix}:R>` : ""
+    );
 }
 
 async function resolveChannel(guild, channelId, fallbackChannel = null) {
@@ -353,14 +414,54 @@ async function startConfirmationPhase(guild, channel, minutes = 15) {
   const targetChannel = await resolveChannel(guild, cfg.slotsChannelId, channel);
   const unixDeadline = Math.floor(cfg.confirmDeadline / 1000);
 
-  await targetChannel.send({
-    content:
-      `⏳ **SLOT CONFIRMATION STARTED** (${safeMins} min — deadline <t:${unixDeadline}:R>)\n` +
+  const customText = renderCustomTemplate(cfg.confirmOpenMsg, cfg, {
+    minutes: safeMins,
+    deadlineUnix: unixDeadline,
+  });
+
+  const body =
+    customText ||
+    `⏳ **SLOT CONFIRMATION STARTED** (${safeMins} min — deadline <t:${unixDeadline}:R>)\n` +
       `Claimed teams must click **✅ Confirm Slot** to keep their spot and change their team text style.\n` +
-      `Teams that click **❌ Cancel & Remove Role** or do not confirm in time will lose their slot and have their role removed.`,
+      `Teams that click **❌ Cancel & Remove Role** or do not confirm in time will lose their slot and have their role removed.`;
+
+  await targetChannel.send({
+    content: body.slice(0, 2000),
     components: [buildConfirmActionRow()],
   });
 
+  return cfg;
+}
+
+async function closeConfirmationPhase(guild, channel, removeUnconfirmed = true) {
+  let cfg = loadConfig();
+
+  if (removeUnconfirmed) {
+    for (const s of cfg.slots) {
+      if ((s.team || s.userId) && !s.confirmed) {
+        if (s.userId && cfg.roleId) {
+          await removeScrimRoleById(guild, s.userId, cfg.roleId);
+        }
+        s.team = "";
+        s.tag = "";
+        s.userId = "";
+        s.confirmed = false;
+      }
+    }
+  }
+
+  cfg.confirmActive = false;
+  cfg.confirmDeadline = 0;
+  cfg = saveConfig(cfg);
+  cfg = await syncSlotsBoard(guild, cfg, channel);
+
+  const targetChannel = await resolveChannel(guild, cfg.slotsChannelId, channel);
+  const customClose = renderCustomTemplate(cfg.confirmCloseMsg, cfg);
+  const closeBody =
+    customClose ||
+    `🔒 **SLOT CONFIRMATION CLOSED** for **${cfg.title}**. Unconfirmed slots were cleared and their roles removed.`;
+
+  await targetChannel.send({ content: closeBody.slice(0, 2000) });
   return cfg;
 }
 
@@ -369,33 +470,8 @@ async function expireUnconfirmedSlots() {
   if (!cfg.confirmActive || !cfg.confirmDeadline) return;
   if (Date.now() < cfg.confirmDeadline) return;
 
-  let changed = false;
-  for (const s of cfg.slots) {
-    if ((s.team || s.userId) && !s.confirmed) {
-      for (const guild of client.guilds.cache.values()) {
-        if (s.userId && cfg.roleId) {
-          await removeScrimRoleById(guild, s.userId, cfg.roleId);
-        }
-      }
-      s.team = "";
-      s.tag = "";
-      s.userId = "";
-      s.confirmed = false;
-      changed = true;
-    }
-  }
-
-  cfg.confirmActive = false;
-  cfg.confirmDeadline = 0;
-  cfg = saveConfig(cfg);
-
-  if (changed) {
-    for (const guild of client.guilds.cache.values()) {
-      cfg = await syncSlotsBoard(guild, cfg, null);
-    }
-    console.log(
-      "[Confirm] Confirmation window expired: unconfirmed slots cleared and roles removed."
-    );
+  for (const guild of client.guilds.cache.values()) {
+    cfg = await closeConfirmationPhase(guild, null, true);
   }
 }
 
@@ -496,6 +572,145 @@ function parseLogoMessage(content) {
   };
 }
 
+// Coordinates for 2-column overall results template (slots 1..10 left, 11..20 right)
+function getResultsRowCoords(slotNumber, width, height) {
+  const isRightCol = slotNumber > 10;
+  const zeroBasedIndex = isRightCol ? slotNumber - 11 : slotNumber - 1;
+  const totalRowsInCol = 10;
+
+  const topY = height * 0.255;
+  const bottomY = height * 0.785;
+  const stepY = (bottomY - topY) / (totalRowsInCol - 1);
+  const y = topY + zeroBasedIndex * stepY;
+
+  if (!isRightCol) {
+    return {
+      teamX: width * 0.085,
+      wwcdX: width * 0.305,
+      placeX: width * 0.365,
+      killsX: width * 0.425,
+      totalX: width * 0.485,
+      y,
+    };
+  }
+
+  return {
+    teamX: width * 0.575,
+    wwcdX: width * 0.795,
+    placeX: width * 0.855,
+    killsX: width * 0.915,
+    totalX: width * 0.968,
+    y,
+  };
+}
+
+async function generateResultsImage(cfg, rowsData) {
+  if (!fs.existsSync(TEMPLATE_PATH)) {
+    return null;
+  }
+
+  const image = await loadImage(TEMPLATE_PATH);
+  const canvas = createCanvas(image.width, image.height);
+  const ctx = canvas.getContext("2d");
+
+  ctx.drawImage(image, 0, 0, image.width, image.height);
+
+  const dateStr = new Intl.DateTimeFormat("en-GB", {
+    timeZone: cfg.timezone || "Europe/Berlin",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+  }).format(new Date());
+
+  ctx.save();
+  ctx.fillStyle = "#111111";
+  ctx.font = `bold ${Math.round(image.height * 0.026)}px sans-serif`;
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+  ctx.fillText(dateStr, image.width * 0.975, image.height * 0.045);
+  ctx.restore();
+
+  for (const item of rowsData) {
+    if (!item || !item.team || item.slot < 1 || item.slot > 20) continue;
+    const coords = getResultsRowCoords(item.slot, image.width, image.height);
+    const fontSize = Math.max(14, Math.round(image.height * 0.021));
+
+    ctx.save();
+    ctx.font = `bold ${fontSize}px sans-serif`;
+    ctx.textBaseline = "middle";
+
+    ctx.fillStyle = "#141414";
+    ctx.textAlign = "left";
+    const cleanTeam = String(item.team)
+      .replace(/^\[[^\]]+\]\s*/, "")
+      .toUpperCase();
+    ctx.fillText(cleanTeam, coords.teamX, coords.y);
+
+    if (Number(item.wwcd) > 0) {
+      ctx.textAlign = "center";
+      ctx.fillText("🍳", coords.wwcdX, coords.y);
+    }
+
+    ctx.textAlign = "center";
+    if (item.place !== undefined && item.place !== null) {
+      ctx.fillText(String(item.place), coords.placeX, coords.y);
+    }
+    if (item.kills !== undefined && item.kills !== null) {
+      ctx.fillText(String(item.kills), coords.killsX, coords.y);
+    }
+    if (item.total !== undefined && item.total !== null) {
+      ctx.fillText(String(item.total), coords.totalX, coords.y);
+    }
+
+    ctx.restore();
+  }
+
+  return canvas.toBuffer("image/png");
+}
+
+function updateScoresFromOcr(cfg, ocrText) {
+  const rawLines = ocrText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+
+  for (const s of cfg.slots) {
+    if (!s.team && !s.tag) continue;
+    const tagClean = (s.tag || "").replace(/^\[|\]$/g, "").trim().toLowerCase();
+    const teamClean = (s.team || "").trim().toLowerCase();
+
+    const matchedLine = rawLines.find(
+      (line) =>
+        (tagClean && tagClean.length >= 2 && line.toLowerCase().includes(tagClean)) ||
+        (teamClean && teamClean.length >= 2 && line.toLowerCase().includes(teamClean))
+    );
+
+    if (matchedLine) {
+      const nums = (matchedLine.match(/\d+/g) || []).map(Number);
+      if (nums.length >= 1) {
+        const killsVal = nums.length >= 2 ? nums[nums.length - 2] : 0;
+        const ptsVal = nums[nums.length - 1];
+        s.kills += killsVal;
+        s.total += ptsVal;
+      }
+    }
+  }
+
+  const ranked = cfg.slots
+    .filter((s) => s.team || s.tag)
+    .sort((a, b) => b.total - a.total || b.kills - a.kills)
+    .slice(0, 20);
+
+  return ranked.map((entry, idx) => ({
+    slot: idx + 1,
+    team: entry.team,
+    wwcd: entry.wwcd,
+    place: idx + 1,
+    kills: entry.kills,
+    total: entry.total,
+  }));
+}
+
 client.once("ready", () => {
   loadConfig();
   runScheduledCheck().catch(() => {});
@@ -534,13 +749,9 @@ client.on("messageCreate", async (message) => {
 
     const foundLogo = cfg.logos[key];
     if (!foundLogo) {
-      return message.reply(
-        `❌ No logo found for **${parsedLogo.teamName}**.`
-      );
+      return message.reply(`❌ No logo found for **${parsedLogo.teamName}**.`);
     }
-    return message.reply(
-      `🛡️ **${parsedLogo.teamName}** logo:\n${foundLogo}`
-    );
+    return message.reply(`🛡️ **${parsedLogo.teamName}** logo:\n${foundLogo}`);
   }
 
   // Strict %register registration format
@@ -615,6 +826,128 @@ client.on("messageCreate", async (message) => {
   const args = message.content.slice(PREFIX.length).trim().split(/ +/);
   const command = args.shift().toLowerCase();
 
+  // !set-score <slot 1-20> <wwcd> <kills> <total>
+  if (command === "set-score") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    const slotNum = parseInt(args[0], 10);
+    const wwcd = parseInt(args[1], 10);
+    const kills = parseInt(args[2], 10);
+    const total = parseInt(args[3], 10);
+
+    if (
+      isNaN(slotNum) ||
+      slotNum < 1 ||
+      slotNum > 20 ||
+      isNaN(wwcd) ||
+      isNaN(kills) ||
+      isNaN(total)
+    ) {
+      return message.reply(
+        "Usage: `!set-score <slot 1-20> <wwcd> <kills> <total>` (e.g. `!set-score 1 1 12 22`)"
+      );
+    }
+
+    let cfg = loadConfig();
+    const targetSlot = cfg.slots[slotNum - 1];
+    if (!targetSlot || !targetSlot.team) {
+      return message.reply(`❌ Slot **#${slotNum}** has no team assigned.`);
+    }
+
+    targetSlot.wwcd = wwcd;
+    targetSlot.kills = kills;
+    targetSlot.total = total;
+    cfg = saveConfig(cfg);
+
+    return message.reply(
+      `✅ Updated **${targetSlot.team}** (Slot #${slotNum}) — WWCD: **${wwcd}**, Kills: **${kills}**, Total: **${total}**.`
+    );
+  }
+
+  // !results [match] with optional attached screenshot(s)
+  if (command === "results") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+
+    const matchNum = args[0] ? `Match ${args[0]}` : "Overall";
+    const statusMsg = await message.reply(
+      `📊 Preparing results for **${matchNum}**...`
+    );
+
+    let cfg = loadConfig();
+
+    const imageAttachments = message.attachments.filter((att) =>
+      att.contentType
+        ? att.contentType.startsWith("image/")
+        : /\.(png|jpe?g|webp|gif)$/i.test(att.name || "")
+    );
+
+    if (imageAttachments.size > 0) {
+      let combinedOcr = "";
+      for (const att of imageAttachments.values()) {
+        const res = await Tesseract.recognize(att.url, "eng").catch(() => null);
+        if (res?.data?.text) {
+          combinedOcr += `\n${res.data.text}`;
+        }
+      }
+      updateScoresFromOcr(cfg, combinedOcr);
+      cfg = saveConfig(cfg);
+    }
+
+    const rowsData = cfg.slots
+      .filter((s) => s.team || s.tag)
+      .slice(0, 20)
+      .map((s, idx) => ({
+        slot: idx + 1,
+        team: s.tag
+          ? `[${s.tag.replace(/^\[|\]$/g, "")}] ${s.team}`.trim()
+          : s.team,
+        wwcd: s.wwcd,
+        place: s.place || idx + 1,
+        kills: s.kills,
+        total: s.total,
+      }));
+
+    const resultsCh = await resolveChannel(
+      message.guild,
+      cfg.resultsChannelId,
+      message.channel
+    );
+
+    const renderedPng = await generateResultsImage(cfg, rowsData);
+    if (renderedPng) {
+      const file = new AttachmentBuilder(renderedPng, {
+        name: "overall-results.png",
+      });
+      await resultsCh.send({
+        content: `🏆 **${cfg.title} — ${matchNum.toUpperCase()} RESULTS**`,
+        files: [file],
+      });
+      return statusMsg.edit(`✅ Results image posted in ${resultsCh}.`);
+    }
+
+    const textBoard =
+      rowsData.length > 0
+        ? rowsData
+            .map(
+              (r) =>
+                `${getSlotEmoji(r.slot)} **${r.team}** | WWCD: ${r.wwcd} | Place: ${r.place} | Kills: ${r.kills} | Total: **${r.total}**`
+            )
+            .join("\n")
+        : "No teams found in slots.";
+
+    await resultsCh.send({
+      content: `__**${cfg.title} — ${matchNum.toUpperCase()} RESULTS**__\n\n${textBoard}\n\n*(Add \`template.png\` in the bot folder to render directly onto your designer's table)*`.slice(
+        0,
+        2000
+      ),
+    });
+
+    return statusMsg.edit(`✅ Results posted in ${resultsCh}.`);
+  }
+
   // !miss-[match] (e.g. !miss-2)
   const missMatch = /^miss-(\d+)$/.exec(command);
   if (missMatch) {
@@ -651,7 +984,9 @@ client.on("messageCreate", async (message) => {
         "You need `Manage Server` permission for this command."
       );
     }
-    const rawRoleArg = (openRoleMatch ? openRoleMatch[1] : closeRoleMatch[1]).trim();
+    const rawRoleArg = (
+      openRoleMatch ? openRoleMatch[1] : closeRoleMatch[1]
+    ).trim();
     const roleId = extractId(rawRoleArg);
     const role = roleId
       ? message.guild.roles.cache.get(roleId)
@@ -804,7 +1139,8 @@ client.on("messageCreate", async (message) => {
         `• **Role ID:** ${cfg.roleId || "Not set"}\n` +
         `• **Staff Channel:** ${cfg.staffChannelId ? `<#${cfg.staffChannelId}>` : "Not set"}\n` +
         `• **Slots Channel:** ${cfg.slotsChannelId ? `<#${cfg.slotsChannelId}>` : "Current"}\n` +
-        `• **Logo Channel:** ${cfg.logoChannelId ? `<#${cfg.logoChannelId}>` : "Not set"}`
+        `• **Logo Channel:** ${cfg.logoChannelId ? `<#${cfg.logoChannelId}>` : "Not set"}\n` +
+        `• **Results Channel:** ${cfg.resultsChannelId ? `<#${cfg.resultsChannelId}>` : "Current"}`
     );
   }
 
@@ -836,7 +1172,17 @@ client.on("messageCreate", async (message) => {
     cfg.maxSlots = count;
     if (count > oldMax) {
       for (let i = oldMax + 1; i <= count; i++) {
-        cfg.slots.push({ slot: i, team: "", tag: "", userId: "", confirmed: false });
+        cfg.slots.push({
+          slot: i,
+          team: "",
+          tag: "",
+          userId: "",
+          confirmed: false,
+          wwcd: 0,
+          place: 0,
+          kills: 0,
+          total: 0,
+        });
       }
     } else if (count < oldMax) {
       cfg.slots = cfg.slots.slice(0, count);
@@ -895,6 +1241,97 @@ client.on("messageCreate", async (message) => {
     return message.reply(`✅ Team logo channel set to <#${chId}>.`);
   }
 
+  if (command === "set-results-ch") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    const chId = extractId(args[0]) || message.channel.id;
+    let cfg = loadConfig();
+    cfg.resultsChannelId = chId;
+    cfg = saveConfig(cfg);
+    return message.reply(`✅ Results channel set to <#${chId}>.`);
+  }
+
+  if (command === "set-open-msg") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    const rawText = message.content
+      .slice(
+        message.content.toLowerCase().indexOf("!set-open-msg") +
+          "!set-open-msg".length
+      )
+      .trim();
+    if (!rawText) {
+      return message.reply("Usage: `!set-open-msg <your custom open message>`");
+    }
+    let cfg = loadConfig();
+    cfg.openMsg = rawText;
+    cfg = saveConfig(cfg);
+    return message.reply("✅ Custom registration OPEN message saved.");
+  }
+
+  if (command === "set-close-msg") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    const rawText = message.content
+      .slice(
+        message.content.toLowerCase().indexOf("!set-close-msg") +
+          "!set-close-msg".length
+      )
+      .trim();
+    if (!rawText) {
+      return message.reply("Usage: `!set-close-msg <your custom close message>`");
+    }
+    let cfg = loadConfig();
+    cfg.closeMsg = rawText;
+    cfg = saveConfig(cfg);
+    return message.reply("✅ Custom registration CLOSE message saved.");
+  }
+
+  if (command === "set-confirm-open-msg") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    const rawText = message.content
+      .slice(
+        message.content.toLowerCase().indexOf("!set-confirm-open-msg") +
+          "!set-confirm-open-msg".length
+      )
+      .trim();
+    if (!rawText) {
+      return message.reply(
+        "Usage: `!set-confirm-open-msg <your custom confirmation open message>`"
+      );
+    }
+    let cfg = loadConfig();
+    cfg.confirmOpenMsg = rawText;
+    cfg = saveConfig(cfg);
+    return message.reply("✅ Custom confirmation OPEN message saved.");
+  }
+
+  if (command === "set-confirm-close-msg") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    const rawText = message.content
+      .slice(
+        message.content.toLowerCase().indexOf("!set-confirm-close-msg") +
+          "!set-confirm-close-msg".length
+      )
+      .trim();
+    if (!rawText) {
+      return message.reply(
+        "Usage: `!set-confirm-close-msg <your custom confirmation close message>`"
+      );
+    }
+    let cfg = loadConfig();
+    cfg.confirmCloseMsg = rawText;
+    cfg = saveConfig(cfg);
+    return message.reply("✅ Custom confirmation CLOSE message saved.");
+  }
+
   if (command === "set-schedule") {
     if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
       return message.reply("You need `Manage Server` permission.");
@@ -904,7 +1341,9 @@ client.on("messageCreate", async (message) => {
       cfg.openTime = "";
       cfg.closeTime = "";
       cfg = saveConfig(cfg);
-      return message.reply("✅ Scheduled registration window cleared (Manual mode).");
+      return message.reply(
+        "✅ Scheduled registration window cleared (Manual mode)."
+      );
     }
     const openVal = args[0].trim();
     const closeVal = args[1] ? args[1].trim() : "";
@@ -972,7 +1411,10 @@ client.on("messageCreate", async (message) => {
     cfg.enabled = true;
     cfg = saveConfig(cfg);
     await syncSlotsBoard(message.guild, cfg, message.channel);
-    return message.reply(`🟢 Registrations **OPENED** for **${cfg.title}**.`);
+    const customOpen = renderCustomTemplate(cfg.openMsg, cfg);
+    return message.channel.send(
+      customOpen || `🟢 Registrations **OPENED** for **${cfg.title}**.`
+    );
   }
 
   if (command === "close") {
@@ -983,7 +1425,10 @@ client.on("messageCreate", async (message) => {
     cfg.enabled = false;
     cfg = saveConfig(cfg);
     await syncSlotsBoard(message.guild, cfg, message.channel);
-    return message.reply(`🔴 Registrations **CLOSED** for **${cfg.title}**.`);
+    const customClose = renderCustomTemplate(cfg.closeMsg, cfg);
+    return message.channel.send(
+      customClose || `🔴 Registrations **CLOSED** for **${cfg.title}**.`
+    );
   }
 
   if (command === "notify") {
@@ -1021,7 +1466,7 @@ client.on("messageCreate", async (message) => {
     await message.delete().catch(() => {});
   }
 
-  if (command === "confirm-slots") {
+  if (command === "confirm-slots" || command === "confirm-open") {
     if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
       return message.reply(
         "You need `Manage Server` permission to start slot confirmation."
@@ -1030,6 +1475,17 @@ client.on("messageCreate", async (message) => {
 
     const minsArg = args[0] ? parseInt(args[0], 10) : 15;
     await startConfirmationPhase(message.guild, message.channel, minsArg);
+    await message.delete().catch(() => {});
+  }
+
+  if (command === "confirm-close") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply(
+        "You need `Manage Server` permission to close slot confirmation."
+      );
+    }
+
+    await closeConfirmationPhase(message.guild, message.channel, true);
     await message.delete().catch(() => {});
   }
 
