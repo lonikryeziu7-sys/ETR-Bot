@@ -62,6 +62,7 @@ const REFRESH_EMOJI = "🔄";
 
 const CONFIRM_YES_EMOJIS = new Set(["✔️", "✔", "✅"]);
 const CONFIRM_NO_EMOJIS = new Set(["✖️", "✖", "❌"]);
+const DEFAULT_ACCEPT_REACTION = "✅";
 const DEFAULT_YES_REACTION = "✔️";
 const DEFAULT_NO_REACTION = "✖️";
 
@@ -97,6 +98,12 @@ function extractEmojiNameForReaction(token) {
   const customMatch = /^<a?:([A-Za-z0-9_]+):(\d{17,20})>$/.exec(token.trim());
   if (customMatch) return customMatch[2];
   return token.trim();
+}
+
+function isAcceptReactionEmoji(emojiIdOrName, cfg) {
+  const customId = extractEmojiNameForReaction(cfg?.acceptEmoji);
+  if (customId) return emojiIdOrName === customId;
+  return emojiIdOrName === DEFAULT_ACCEPT_REACTION || emojiIdOrName === "✔️" || emojiIdOrName === "✔";
 }
 
 function isConfirmReactionEmoji(emojiName, cfg) {
@@ -167,6 +174,20 @@ function getSlotEmoji(num, cfg = null, isVipSlot = false, guild = null) {
     return CIRCLED_NUMBERS[num - 1];
   }
   return `**${num}.**`;
+}
+
+function getWaitlistReactionEmoji(cfg) {
+  if (cfg?.waitlistEmoji && cfg.waitlistEmoji.trim()) {
+    return extractEmojiNameForReaction(cfg.waitlistEmoji);
+  }
+  return "📋";
+}
+
+function getWaitlistDisplayEmoji(cfg, guild = null) {
+  if (cfg?.waitlistEmoji && cfg.waitlistEmoji.trim()) {
+    return normalizeCustomEmojiToken(cfg.waitlistEmoji, guild);
+  }
+  return "📋";
 }
 
 function buildEmptySlots(maxSlots, startSlot = 1, vipSize = 0) {
@@ -327,7 +348,10 @@ function normalizeConfig(raw) {
       typeof safeRaw.waitlistEnabled === "boolean"
         ? safeRaw.waitlistEnabled
         : true,
-    automateSlots: Boolean(safeRaw.automateSlots),
+    waitlistOpen:
+      typeof safeRaw.waitlistOpen === "boolean" ? safeRaw.waitlistOpen : true,
+    automateSlots:
+      typeof safeRaw.automateSlots === "boolean" ? safeRaw.automateSlots : false,
     disableEmbed:
       typeof safeRaw.disableEmbed === "boolean" ? safeRaw.disableEmbed : true,
     disableVipEmoji:
@@ -355,35 +379,43 @@ function normalizeConfig(raw) {
       typeof safeRaw.waitlistRoleId === "string"
         ? safeRaw.waitlistRoleId.trim()
         : "",
-    staffChannelId:
-      typeof safeRaw.staffChannelId === "string"
-        ? safeRaw.staffChannelId.trim()
-        : "",
+    regChannelId:
+      typeof safeRaw.regChannelId === "string" ? safeRaw.regChannelId.trim() : "",
     slotsChannelId:
       typeof safeRaw.slotsChannelId === "string"
         ? safeRaw.slotsChannelId.trim()
+        : "",
+    confirmChannelId:
+      typeof safeRaw.confirmChannelId === "string"
+        ? safeRaw.confirmChannelId.trim()
         : "",
     waitlistChannelId:
       typeof safeRaw.waitlistChannelId === "string"
         ? safeRaw.waitlistChannelId.trim()
         : "",
+    resultsChannelId:
+      typeof safeRaw.resultsChannelId === "string"
+        ? safeRaw.resultsChannelId.trim()
+        : "",
+    staffChannelId:
+      typeof safeRaw.staffChannelId === "string"
+        ? safeRaw.staffChannelId.trim()
+        : "",
     waitlistMessageId:
       typeof safeRaw.waitlistMessageId === "string"
         ? safeRaw.waitlistMessageId.trim()
         : "",
-    logoChannelId:
-      typeof safeRaw.logoChannelId === "string"
-        ? safeRaw.logoChannelId.trim()
-        : "",
-    resultsChannelId:
-      typeof safeRaw.resultsChannelId === "string"
-        ? safeRaw.resultsChannelId.trim()
+    slotsMessageId:
+      typeof safeRaw.slotsMessageId === "string"
+        ? safeRaw.slotsMessageId.trim()
         : "",
     resultFontColor:
       typeof safeRaw.resultFontColor === "string" &&
       safeRaw.resultFontColor.trim()
         ? safeRaw.resultFontColor.trim()
         : "#141414",
+    acceptEmoji:
+      typeof safeRaw.acceptEmoji === "string" ? safeRaw.acceptEmoji.trim() : "",
     vipEmoji: typeof safeRaw.vipEmoji === "string" ? safeRaw.vipEmoji.trim() : "",
     confirmEmoji:
       typeof safeRaw.confirmEmoji === "string" ? safeRaw.confirmEmoji.trim() : "",
@@ -391,9 +423,9 @@ function normalizeConfig(raw) {
       typeof safeRaw.unconfirmEmoji === "string"
         ? safeRaw.unconfirmEmoji.trim()
         : "",
-    slotsMessageId:
-      typeof safeRaw.slotsMessageId === "string"
-        ? safeRaw.slotsMessageId.trim()
+    waitlistEmoji:
+      typeof safeRaw.waitlistEmoji === "string"
+        ? safeRaw.waitlistEmoji.trim()
         : "",
     openMsg: typeof safeRaw.openMsg === "string" ? safeRaw.openMsg : "",
     closeMsg: typeof safeRaw.closeMsg === "string" ? safeRaw.closeMsg : "",
@@ -402,6 +434,10 @@ function normalizeConfig(raw) {
     confirmCloseMsg:
       typeof safeRaw.confirmCloseMsg === "string"
         ? safeRaw.confirmCloseMsg
+        : "",
+    waitlistOpenMsg:
+      typeof safeRaw.waitlistOpenMsg === "string"
+        ? safeRaw.waitlistOpenMsg
         : "",
     confirmActive: Boolean(safeRaw.confirmActive),
     confirmDeadline:
@@ -580,25 +616,50 @@ function buildSlotsPlainMessage(cfg, guild = null) {
   return lines.join("\n").slice(0, 2000);
 }
 
-async function syncWaitlistChannel(guild, cfg) {
-  if (!cfg.waitlistEnabled || !cfg.waitlistChannelId) return cfg;
-  const wlChannel = await resolveChannel(guild, cfg.waitlistChannelId, null);
-  if (!wlChannel) return cfg;
+async function applyWaitlistReactionToMessage(msg, cfg) {
+  const rxEmoji = getWaitlistReactionEmoji(cfg);
+  await msg.react(rxEmoji).catch(async () => {
+    await msg.react("📋").catch(() => {});
+  });
+}
 
-  const content = formatWaitlistLines(cfg);
+async function syncWaitlistChannel(guild, cfg, fallbackChannel = null) {
+  if (!cfg.waitlistEnabled) return cfg;
+  const wlChannel = await resolveChannel(
+    guild,
+    cfg.waitlistChannelId,
+    fallbackChannel
+  );
+  if (!wlChannel || !cfg.waitlistChannelId) return cfg;
+
+  const badge = getWaitlistDisplayEmoji(cfg, guild);
+  const intro = renderCustomTemplate(cfg.waitlistOpenMsg, cfg);
+  const content =
+    `${intro ? `${intro}\n\n` : ""}${formatWaitlistLines(cfg)}\n\n` +
+    (cfg.waitlistOpen
+      ? `React with ${badge} to join or leave the waitlist.`
+      : `🔴 Waitlist is currently closed.`).slice(0, 2000);
+
   if (cfg.waitlistMessageId) {
     const existingMsg = await wlChannel.messages
       .fetch(cfg.waitlistMessageId)
       .catch(() => null);
     if (existingMsg) {
       await existingMsg.edit({ content, embeds: [] }).catch(() => {});
+      if (cfg.waitlistOpen) {
+        await applyWaitlistReactionToMessage(existingMsg, cfg);
+      }
       return cfg;
     }
   }
 
   const sent = await wlChannel.send({ content });
   cfg.waitlistMessageId = sent.id;
-  return saveConfig(cfg);
+  cfg = saveConfig(cfg);
+  if (cfg.waitlistOpen) {
+    await applyWaitlistReactionToMessage(sent, cfg);
+  }
+  return cfg;
 }
 
 async function syncSlotsBoard(guild, cfg, fallbackChannel = null) {
@@ -628,7 +689,7 @@ async function syncSlotsBoard(guild, cfg, fallbackChannel = null) {
     }
   }
 
-  cfg = await syncWaitlistChannel(guild, cfg);
+  cfg = await syncWaitlistChannel(guild, cfg, fallbackChannel);
   return cfg;
 }
 
@@ -703,15 +764,14 @@ function buildReactionConfigEmbed(cfg, view = "main") {
       .setTitle(`⚙️ Settings Menu (${cfg.title})`)
       .setDescription(
         "*(React to manage)*\n\n" +
-          `1️⃣ **Scrim ID**\n\`${cfg.scrimId}\`\n\n` +
-          `2️⃣ **Name of Scrim**\n\`${cfg.title}\`\n\n` +
-          `3️⃣ **Lobby Size**\n\`${cfg.maxSlots}\`\n\n` +
-          `4️⃣ **VIP Size**\n\`${cfg.vipSize}\`\n\n` +
-          `5️⃣ **Start Slot**\n\`${cfg.startSlot}\`\n\n` +
-          `6️⃣ **Automate Slots:** \`${cfg.automateSlots ? "YES" : "NO"}\`\n` +
-          `> Auto replace canceled teams with waitlisted teams, and auto add new reg teams to free slot.\n\n` +
-          `7️⃣ **Disable Embed:** \`${cfg.disableEmbed ? "YES" : "NO"}\`\n\n` +
-          `8️⃣ **Disable VIP Emoji (Slot):** \`${cfg.disableVipEmoji ? "YES" : "NO"}\`\n\n` +
+          `1️⃣ **Scrim ID:** \`${cfg.scrimId}\`\n` +
+          `2️⃣ **Name of Scrim:** \`${cfg.title}\`\n` +
+          `3️⃣ **Lobby Size:** \`${cfg.maxSlots}\`\n` +
+          `4️⃣ **VIP Size:** \`${cfg.vipSize}\`\n` +
+          `5️⃣ **Start Slot:** \`${cfg.startSlot}\`\n` +
+          `6️⃣ **Auto-Accept %register:** \`${cfg.automateSlots ? "YES (Auto)" : "NO (Staff Reaction)"}\`\n` +
+          `> When NO, staff accepts teams by reacting with ${cfg.acceptEmoji || DEFAULT_ACCEPT_REACTION} on \`%register\`.\n\n` +
+          `7️⃣ **Disable VIP Emoji (Slot):** \`${cfg.disableVipEmoji ? "YES" : "NO"}\`\n\n` +
           `◀️ **Back to Management** • 🔄 **Refresh**`
       )
       .setColor(0x0ea5e9);
@@ -721,15 +781,32 @@ function buildReactionConfigEmbed(cfg, view = "main") {
     return new EmbedBuilder()
       .setTitle(`📺 Channels Menu (${cfg.title})`)
       .setDescription(
-        "*(React to set channel ID or mention in next message)*\n\n" +
-          `1️⃣ **Staff Channel:** ${cfg.staffChannelId ? `<#${cfg.staffChannelId}>` : "Not set"}\n` +
+        "*(React to set where each message goes — mention `#channel` or paste ID)*\n\n" +
+          `1️⃣ **Registration Open/Close Channel:** ${cfg.regChannelId ? `<#${cfg.regChannelId}>` : "Current"}\n` +
           `2️⃣ **Slots List Channel:** ${cfg.slotsChannelId ? `<#${cfg.slotsChannelId}>` : "Current"}\n` +
-          `3️⃣ **Logo Channel:** ${cfg.logoChannelId ? `<#${cfg.logoChannelId}>` : "Not set"}\n` +
-          `4️⃣ **Results Channel:** ${cfg.resultsChannelId ? `<#${cfg.resultsChannelId}>` : "Current"}\n` +
-          `5️⃣ **Waitlist Channel:** ${cfg.waitlistChannelId ? `<#${cfg.waitlistChannelId}>` : "Same as Slots"}\n\n` +
+          `3️⃣ **Confirmations Open/Close Channel:** ${cfg.confirmChannelId ? `<#${cfg.confirmChannelId}>` : "Same as Slots"}\n` +
+          `4️⃣ **Waitlist Channel:** ${cfg.waitlistChannelId ? `<#${cfg.waitlistChannelId}>` : "Same as Slots"}\n` +
+          `5️⃣ **Results Channel:** ${cfg.resultsChannelId ? `<#${cfg.resultsChannelId}>` : "Current"}\n` +
+          `6️⃣ **Staff / Logs Channel:** ${cfg.staffChannelId ? `<#${cfg.staffChannelId}>` : "Not set"}\n\n` +
           `◀️ **Back to Management** • 🔄 **Refresh**`
       )
       .setColor(0x2563eb);
+  }
+
+  if (view === "emojis") {
+    return new EmbedBuilder()
+      .setTitle(`🎨 Emojis & Results Style (${cfg.title})`)
+      .setDescription(
+        "*(React to change any reaction emoji or result style anytime)*\n\n" +
+          `1️⃣ **Team Accept Reaction Emoji:** ${cfg.acceptEmoji || DEFAULT_ACCEPT_REACTION}\n` +
+          `2️⃣ **Slot Confirm Emoji:** ${cfg.confirmEmoji || DEFAULT_YES_REACTION}\n` +
+          `3️⃣ **Slot Unconfirm Emoji:** ${cfg.unconfirmEmoji || DEFAULT_NO_REACTION}\n` +
+          `4️⃣ **VIP Slot Emoji:** ${cfg.vipEmoji || "👑"}\n` +
+          `5️⃣ **Waitlist Reaction Emoji:** ${cfg.waitlistEmoji || "📋"}\n` +
+          `6️⃣ **Results Font Color:** \`${cfg.resultFontColor}\`\n\n` +
+          `◀️ **Back to Management** • 🔄 **Refresh**`
+      )
+      .setColor(0x10b981);
   }
 
   if (view === "messages") {
@@ -740,7 +817,8 @@ function buildReactionConfigEmbed(cfg, view = "main") {
           `1️⃣ **Open Registration Msg:** ${cfg.openMsg ? `\`${cfg.openMsg.slice(0, 60)}\`` : "Default"}\n` +
           `2️⃣ **Close Registration Msg:** ${cfg.closeMsg ? `\`${cfg.closeMsg.slice(0, 60)}\`` : "Default"}\n` +
           `3️⃣ **Confirm Open Msg:** ${cfg.confirmOpenMsg ? `\`${cfg.confirmOpenMsg.slice(0, 60)}\`` : "Default"}\n` +
-          `4️⃣ **Confirm Close Msg:** ${cfg.confirmCloseMsg ? `\`${cfg.confirmCloseMsg.slice(0, 60)}\`` : "Default"}\n\n` +
+          `4️⃣ **Confirm Close Msg:** ${cfg.confirmCloseMsg ? `\`${cfg.confirmCloseMsg.slice(0, 60)}\`` : "Default"}\n` +
+          `5️⃣ **Waitlist Open Msg:** ${cfg.waitlistOpenMsg ? `\`${cfg.waitlistOpenMsg.slice(0, 60)}\`` : "Default"}\n\n` +
           `◀️ **Back to Management** • 🔄 **Refresh**`
       )
       .setColor(0x2563eb);
@@ -760,36 +838,38 @@ function buildReactionConfigEmbed(cfg, view = "main") {
       .setColor(0x2563eb);
   }
 
-  const customEmojiCount = Object.keys(cfg.slotEmojis || {}).length;
   const templateStatus = fs.existsSync(TEMPLATE_PATH) ? "Saved" : "Not uploaded";
 
   return new EmbedBuilder()
     .setTitle(`🛠️ Management Panel (${cfg.title})`)
     .setDescription(
-      "*(React with number emoji to configure — %register auto-accepts)*\n\n" +
-        `0️⃣ **Status:** \`${cfg.enabled ? "ON" : "OFF"}\`\nTurn on/off scrim registrations\n\n` +
-        `1️⃣ **General**\nScrim ID, Name, Lobby Size, VIP Size (\`${cfg.vipSize}\`), Start Slot, Automate Slots\n\n` +
-        `2️⃣ **Accepted Role**\nRole: ${cfg.roleId ? `<@&${cfg.roleId}>` : "Not set"}\n\n` +
-        `3️⃣ **Channels**\nStaff, Slots, Logo, Results, Waitlist (${cfg.waitlistChannelId ? `<#${cfg.waitlistChannelId}>` : "Default"})\n\n` +
-        `4️⃣ **Scrim Days & Time (${cfg.timezone})**\nCurrent: \`${formatScheduleLabel(cfg)}\`\n\n` +
-        `5️⃣ **Messages**\nCustomize open/close registration & confirmation messages\n\n` +
-        `6️⃣ **Waitlist**\nStatus: \`${cfg.waitlistEnabled ? `ON (${cfg.waitlist.length})` : "OFF"}\`\n\n` +
-        `7️⃣ **Results & Emojis**\nTemplate: \`${templateStatus}\` • Slot Emojis: \`${customEmojiCount}\` • VIP: ${cfg.vipEmoji || "👑"}\n\n` +
-        `8️⃣ **Waitlist Role**\nRole: ${cfg.waitlistRoleId ? `<@&${cfg.waitlistRoleId}>` : "Not set"}\n\n` +
-        `9️⃣ **Reset Slots**\nClear all claimed slots & waitlist\n\n` +
-        `🔟 **Publish / Sync Slots**\nPost or update plain-text slots & waitlist board`
+      "*(React with number emoji to configure)*\n\n" +
+        `0️⃣ **Registration Status:** \`${cfg.enabled ? "ON" : "OFF"}\`\n` +
+        `1️⃣ **General** — Scrim ID, Name, Lobby Size (\`${cfg.maxSlots}\`), VIP (\`${cfg.vipSize}\`), Accept Mode (\`${cfg.automateSlots ? "Auto" : "Reaction"}\`)\n` +
+        `2️⃣ **Accepted Role** — ${cfg.roleId ? `<@&${cfg.roleId}>` : "Not set"}\n` +
+        `3️⃣ **Channels** — Reg, Slots, Confirm, Waitlist, Results, Staff\n` +
+        `4️⃣ **Schedule (${cfg.timezone})** — \`${formatScheduleLabel(cfg)}\`\n` +
+        `5️⃣ **Messages** — Open/Close texts for Reg, Confirm & Waitlist\n` +
+        `6️⃣ **Waitlist** — \`${cfg.waitlistEnabled ? `ON (${cfg.waitlist.length})` : "OFF"}\`\n` +
+        `7️⃣ **Emojis & Results** — Accept (${cfg.acceptEmoji || DEFAULT_ACCEPT_REACTION}), Confirm, VIP, Waitlist, Template (\`${templateStatus}\`)\n` +
+        `8️⃣ **Waitlist Role** — ${cfg.waitlistRoleId ? `<@&${cfg.waitlistRoleId}>` : "Not set"}\n` +
+        `9️⃣ **Reset Slots** — Clear all claimed slots & waitlist\n` +
+        `🔟 **Publish / Sync Boards** — Post or update slots & waitlist`
     )
     .setColor(0x2563eb);
 }
 
 function getReactionsForView(view) {
   if (view === "general") {
-    return ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", BACK_EMOJI, REFRESH_EMOJI];
+    return ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", BACK_EMOJI, REFRESH_EMOJI];
   }
-  if (view === "channels") {
+  if (view === "channels" || view === "emojis") {
+    return ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", BACK_EMOJI, REFRESH_EMOJI];
+  }
+  if (view === "messages") {
     return ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", BACK_EMOJI, REFRESH_EMOJI];
   }
-  if (view === "messages" || view === "schedule") {
+  if (view === "schedule") {
     return ["1️⃣", "2️⃣", "3️⃣", "4️⃣", BACK_EMOJI, REFRESH_EMOJI];
   }
   return NUM_REACTIONS.concat([REFRESH_EMOJI]);
@@ -858,6 +938,25 @@ async function reactConfirmPair(message, cfg) {
   }
 }
 
+async function announceRegistrationState(guild, cfg, isOpen, fallbackChannel = null) {
+  const regCh = await resolveChannel(guild, cfg.regChannelId, fallbackChannel);
+  if (!regCh) return;
+
+  if (isOpen) {
+    const customOpen = renderCustomTemplate(cfg.openMsg, cfg);
+    await regCh.send(
+      customOpen ||
+        `🟢 Registrations **OPENED** for **${cfg.title}**!\n` +
+          `Format:\n\`\`\`\n%register\nTeam Name\nTeam Tag\n@manager\n\`\`\``
+    );
+  } else {
+    const customClose = renderCustomTemplate(cfg.closeMsg, cfg);
+    await regCh.send(
+      customClose || `🔴 Registrations **CLOSED** for **${cfg.title}**.`
+    );
+  }
+}
+
 async function startConfirmationPhase(guild, channel, minutes = 15) {
   let cfg = loadConfig();
   const safeMins =
@@ -867,11 +966,17 @@ async function startConfirmationPhase(guild, channel, minutes = 15) {
   cfg.confirmDeadline = Date.now() + safeMins * 60 * 1000;
   cfg = saveConfig(cfg);
 
-  const targetChannel = await resolveChannel(guild, cfg.slotsChannelId, channel);
-  cfg = await syncSlotsBoard(guild, cfg, targetChannel);
+  const slotsCh = await resolveChannel(guild, cfg.slotsChannelId, channel);
+  const confirmCh = await resolveChannel(
+    guild,
+    cfg.confirmChannelId || cfg.slotsChannelId,
+    channel
+  );
 
-  if (cfg.slotsMessageId && targetChannel) {
-    const slotsMsg = await targetChannel.messages
+  cfg = await syncSlotsBoard(guild, cfg, slotsCh);
+
+  if (cfg.slotsMessageId && slotsCh) {
+    const slotsMsg = await slotsCh.messages
       .fetch(cfg.slotsMessageId)
       .catch(() => null);
     if (slotsMsg) {
@@ -898,8 +1003,8 @@ async function startConfirmationPhase(guild, channel, minutes = 15) {
     `⏳ **SLOT CONFIRMATION STARTED** (${safeMins} min — deadline <t:${unixDeadline}:R>)\n` +
       `React with **${yesLabel}** to confirm your slot or **${noLabel}** to cancel and remove your role.`;
 
-  if (targetChannel) {
-    const confirmMsg = await targetChannel.send({
+  if (confirmCh) {
+    const confirmMsg = await confirmCh.send({
       content: body.slice(0, 2000),
     });
     activeConfirmMessages.add(confirmMsg.id);
@@ -932,14 +1037,18 @@ async function closeConfirmationPhase(guild, channel, removeUnconfirmed = true) 
   cfg = saveConfig(cfg);
   cfg = await syncSlotsBoard(guild, cfg, channel);
 
-  const targetChannel = await resolveChannel(guild, cfg.slotsChannelId, channel);
+  const confirmCh = await resolveChannel(
+    guild,
+    cfg.confirmChannelId || cfg.slotsChannelId,
+    channel
+  );
   const customClose = renderCustomTemplate(cfg.confirmCloseMsg, cfg);
   const closeBody =
     customClose ||
     `🔒 **SLOT CONFIRMATION CLOSED** for **${cfg.title}**. Unconfirmed slots were cleared and replaced from waitlist if available.`;
 
-  if (targetChannel) {
-    await targetChannel.send({ content: closeBody.slice(0, 2000) });
+  if (confirmCh) {
+    await confirmCh.send({ content: closeBody.slice(0, 2000) });
   }
   return cfg;
 }
@@ -967,6 +1076,7 @@ async function runScheduledCheck() {
     cfg.enabled = windowState;
     cfg = saveConfig(cfg);
     for (const guild of client.guilds.cache.values()) {
+      await announceRegistrationState(guild, cfg, windowState, null);
       cfg = await syncSlotsBoard(guild, cfg, null);
     }
   }
@@ -1190,18 +1300,18 @@ function updateScoresFromOcr(cfg, ocrText) {
       const nums = (combinedSnippet.match(/\d+/g) || []).map(Number);
 
       if (nums.length >= 3) {
-        s.place = nums[nums.length - 3];
-        s.kills = nums[nums.length - 2];
-        s.total = nums[nums.length - 1];
+        s.place += nums[nums.length - 3];
+        s.kills += nums[nums.length - 2];
+        s.total += nums[nums.length - 1];
       } else if (nums.length === 2) {
-        s.kills = nums[0];
-        s.total = nums[1];
+        s.kills += nums[0];
+        s.total += nums[1];
       } else if (nums.length === 1) {
-        s.total = nums[0];
+        s.total += nums[0];
       }
 
       if (/wwcd|chicken|winner/i.test(combinedSnippet)) {
-        s.wwcd = Math.max(1, s.wwcd + 1);
+        s.wwcd += 1;
       }
     }
   }
@@ -1235,9 +1345,115 @@ client.on("messageReactionAdd", async (reaction, user) => {
   const msg = reaction.message;
   if (!msg || !msg.guild) return;
 
+  if (msg.partial) {
+    await msg.fetch().catch(() => {});
+  }
+
   const emoji = reaction.emoji.id || reaction.emoji.name;
   let cfg = loadConfig();
 
+  // 1) Staff reaction to accept a %register message
+  if (
+    msg.content &&
+    msg.content.trimStart().toLowerCase().startsWith("%register") &&
+    isAcceptReactionEmoji(emoji, cfg)
+  ) {
+    const staffMember = await msg.guild.members.fetch(user.id).catch(() => null);
+    if (
+      !staffMember ||
+      !staffMember.permissions.has(PermissionsBitField.Flags.ManageGuild)
+    ) {
+      await reaction.users.remove(user.id).catch(() => {});
+      return;
+    }
+
+    const parsed = parseRegisterMessage(msg.content.trimStart());
+    if (!parsed) {
+      await msg.reply("❌ Invalid `%register` format on this message.");
+      return;
+    }
+
+    const alreadyInSlot = cfg.slots.find((s) => s.userId === parsed.managerId);
+    const alreadyInWaitlist = cfg.waitlist.find(
+      (w) => w.userId === parsed.managerId
+    );
+    if (alreadyInSlot || alreadyInWaitlist) {
+      return;
+    }
+
+    const result = await assignTeamToSlot(msg.guild, cfg, {
+      teamName: parsed.teamName,
+      teamTag: parsed.teamTag,
+      userId: parsed.managerId,
+      targetSlotNum: null,
+      forceVip: false,
+    });
+
+    if (!result.ok) {
+      await msg.reply(`❌ ${result.reason}`);
+      return;
+    }
+
+    if (result.type === "waitlist") {
+      await msg.reply(
+        `📋 Accepted **[${parsed.teamTag}] ${parsed.teamName}** (<@${parsed.managerId}>) into **Waitlist #${result.position}**.`
+      );
+    } else {
+      const slotEmoji = getSlotEmoji(
+        result.slot.slot,
+        result.cfg,
+        result.slot.isVip,
+        msg.guild
+      );
+      await msg.reply(
+        `✅ Accepted **[${parsed.teamTag}] ${parsed.teamName}** (<@${parsed.managerId}>) in slot **${slotEmoji} (#${result.slot.slot})**!`
+      );
+    }
+    return;
+  }
+
+  // 2) Waitlist reaction join/leave
+  const waitlistRx = getWaitlistReactionEmoji(cfg);
+  if (
+    cfg.waitlistEnabled &&
+    cfg.waitlistOpen &&
+    msg.id === cfg.waitlistMessageId &&
+    emoji === waitlistRx
+  ) {
+    await reaction.users.remove(user.id).catch(() => {});
+
+    const existingIdx = cfg.waitlist.findIndex((w) => w.userId === user.id);
+    if (existingIdx !== -1) {
+      cfg.waitlist.splice(existingIdx, 1);
+      await setRoleStateForUser(msg.guild, user.id, cfg.waitlistRoleId, false);
+      cfg = saveConfig(cfg);
+      cfg = await syncWaitlistChannel(msg.guild, cfg);
+      const notice = await msg.channel.send(
+        `➖ <@${user.id}> left the **Waitlist**.`
+      );
+      setTimeout(() => notice.delete().catch(() => {}), 4000);
+      return;
+    }
+
+    const member = await msg.guild.members.fetch(user.id).catch(() => null);
+    const displayName = member?.displayName || user.username;
+    cfg.waitlist.push({
+      team: displayName,
+      tag: "",
+      userId: user.id,
+    });
+    await transitionUserToWaitlist(msg.guild, cfg, user.id);
+    cfg = saveConfig(cfg);
+    cfg = await syncWaitlistChannel(msg.guild, cfg);
+
+    const notice = await msg.channel.send(
+      `📋 <@${user.id}> added to **Waitlist #${cfg.waitlist.length}**!`
+    );
+    setTimeout(() => notice.delete().catch(() => {}), 4000);
+    return;
+  }
+
+  // 3) Slot confirmation / unconfirmation reactions
   const isConfirmAction = isConfirmReactionEmoji(emoji, cfg);
   const isUnconfirmAction = isUnconfirmReactionEmoji(emoji, cfg);
 
@@ -1287,6 +1503,7 @@ client.on("messageReactionAdd", async (reaction, user) => {
     }
   }
 
+  // 4) Management Panel (!init / !config)
   const view = menuViewByMessage.get(msg.id);
   if (!view) return;
 
@@ -1311,6 +1528,7 @@ client.on("messageReactionAdd", async (reaction, user) => {
     if (emoji === "0️⃣") {
       cfg.enabled = !cfg.enabled;
       cfg = saveConfig(cfg);
+      await announceRegistrationState(msg.guild, cfg, cfg.enabled, msg.channel);
       await syncSlotsBoard(msg.guild, cfg, msg.channel);
       await renderReactionConfigMessage(msg, "main");
       return;
@@ -1351,25 +1569,14 @@ client.on("messageReactionAdd", async (reaction, user) => {
     }
     if (emoji === "6️⃣") {
       cfg.waitlistEnabled = !cfg.waitlistEnabled;
+      cfg.waitlistOpen = cfg.waitlistEnabled;
       cfg = saveConfig(cfg);
       await syncSlotsBoard(msg.guild, cfg, msg.channel);
       await renderReactionConfigMessage(msg, "main");
       return;
     }
     if (emoji === "7️⃣") {
-      await promptTextSetting(
-        msg.channel,
-        user.id,
-        msg,
-        "enter **Result Font Color** hex (e.g. `#141414`):",
-        async (val) => {
-          cfg = loadConfig();
-          cfg.resultFontColor = val || "#141414";
-          cfg = saveConfig(cfg);
-          await renderReactionConfigMessage(msg, "main");
-          return `✅ Result font color set to \`${cfg.resultFontColor}\`.`;
-        }
-      );
+      await renderReactionConfigMessage(msg, "emojis");
       return;
     }
     if (emoji === "8️⃣") {
@@ -1508,10 +1715,6 @@ client.on("messageReactionAdd", async (reaction, user) => {
       cfg = saveConfig(cfg);
       await renderReactionConfigMessage(msg, "general");
     } else if (emoji === "7️⃣") {
-      cfg.disableEmbed = !cfg.disableEmbed;
-      cfg = saveConfig(cfg);
-      await renderReactionConfigMessage(msg, "general");
-    } else if (emoji === "8️⃣") {
       cfg.disableVipEmoji = !cfg.disableVipEmoji;
       cfg = saveConfig(cfg);
       await syncSlotsBoard(msg.guild, cfg, msg.channel);
@@ -1521,11 +1724,12 @@ client.on("messageReactionAdd", async (reaction, user) => {
 
   if (view === "channels") {
     const mapCh = {
-      "1️⃣": ["staffChannelId", "Staff Channel"],
+      "1️⃣": ["regChannelId", "Registration Open/Close Channel"],
       "2️⃣": ["slotsChannelId", "Slots List Channel"],
-      "3️⃣": ["logoChannelId", "Logo Channel"],
-      "4️⃣": ["resultsChannelId", "Results Channel"],
-      "5️⃣": ["waitlistChannelId", "Waitlist Channel"],
+      "3️⃣": ["confirmChannelId", "Confirmations Channel"],
+      "4️⃣": ["waitlistChannelId", "Waitlist Channel"],
+      "5️⃣": ["resultsChannelId", "Results Channel"],
+      "6️⃣": ["staffChannelId", "Staff / Logs Channel"],
     };
     if (mapCh[emoji]) {
       const [field, label] = mapCh[emoji];
@@ -1558,12 +1762,107 @@ client.on("messageReactionAdd", async (reaction, user) => {
     }
   }
 
+  if (view === "emojis") {
+    if (emoji === "1️⃣") {
+      await promptTextSetting(
+        msg.channel,
+        user.id,
+        msg,
+        "send the new **Team Accept Reaction Emoji** (e.g. `✅` or `<:accept:123456789>`):",
+        async (val) => {
+          cfg = loadConfig();
+          cfg.acceptEmoji = normalizeCustomEmojiToken(val, msg.guild);
+          cfg = saveConfig(cfg);
+          await renderReactionConfigMessage(msg, "emojis");
+          return `✅ Team Accept Reaction Emoji set to ${cfg.acceptEmoji}.`;
+        }
+      );
+    } else if (emoji === "2️⃣") {
+      await promptTextSetting(
+        msg.channel,
+        user.id,
+        msg,
+        "send the new **Slot Confirm Emoji** (e.g. `✔️` or `<:yes:123456789>`):",
+        async (val) => {
+          cfg = loadConfig();
+          cfg.confirmEmoji = normalizeCustomEmojiToken(val, msg.guild);
+          cfg = saveConfig(cfg);
+          await syncSlotsBoard(msg.guild, cfg, msg.channel);
+          await renderReactionConfigMessage(msg, "emojis");
+          return `✅ Slot Confirm Emoji set to ${cfg.confirmEmoji}.`;
+        }
+      );
+    } else if (emoji === "3️⃣") {
+      await promptTextSetting(
+        msg.channel,
+        user.id,
+        msg,
+        "send the new **Slot Unconfirm Emoji** (e.g. `✖️` or `<:no:123456789>`):",
+        async (val) => {
+          cfg = loadConfig();
+          cfg.unconfirmEmoji = normalizeCustomEmojiToken(val, msg.guild);
+          cfg = saveConfig(cfg);
+          await syncSlotsBoard(msg.guild, cfg, msg.channel);
+          await renderReactionConfigMessage(msg, "emojis");
+          return `✅ Slot Unconfirm Emoji set to ${cfg.unconfirmEmoji}.`;
+        }
+      );
+    } else if (emoji === "4️⃣") {
+      await promptTextSetting(
+        msg.channel,
+        user.id,
+        msg,
+        "send the new **VIP Slot Emoji** (e.g. `👑` or `<:vip:123456789>`):",
+        async (val) => {
+          cfg = loadConfig();
+          cfg.vipEmoji = normalizeCustomEmojiToken(val, msg.guild);
+          cfg.disableVipEmoji = false;
+          cfg = saveConfig(cfg);
+          await syncSlotsBoard(msg.guild, cfg, msg.channel);
+          await renderReactionConfigMessage(msg, "emojis");
+          return `👑 VIP Slot Emoji set to ${cfg.vipEmoji}.`;
+        }
+      );
+    } else if (emoji === "5️⃣") {
+      await promptTextSetting(
+        msg.channel,
+        user.id,
+        msg,
+        "send the new **Waitlist Reaction Emoji** (e.g. `📋` or `<:wl:123456789>`):",
+        async (val) => {
+          cfg = loadConfig();
+          cfg.waitlistEmoji = normalizeCustomEmojiToken(val, msg.guild);
+          cfg.waitlistMessageId = "";
+          cfg = saveConfig(cfg);
+          await syncWaitlistChannel(msg.guild, cfg, msg.channel);
+          await renderReactionConfigMessage(msg, "emojis");
+          return `📋 Waitlist Reaction Emoji set to ${cfg.waitlistEmoji}.`;
+        }
+      );
+    } else if (emoji === "6️⃣") {
+      await promptTextSetting(
+        msg.channel,
+        user.id,
+        msg,
+        "enter **Result Font Color** hex (e.g. `#141414` or `#ffffff`):",
+        async (val) => {
+          cfg = loadConfig();
+          cfg.resultFontColor = val || "#141414";
+          cfg = saveConfig(cfg);
+          await renderReactionConfigMessage(msg, "emojis");
+          return `✅ Result Font Color set to \`${cfg.resultFontColor}\`.`;
+        }
+      );
+    }
+  }
+
   if (view === "messages") {
     const mapMsg = {
       "1️⃣": ["openMsg", "Open Registration Msg"],
       "2️⃣": ["closeMsg", "Close Registration Msg"],
       "3️⃣": ["confirmOpenMsg", "Confirm Open Msg"],
       "4️⃣": ["confirmCloseMsg", "Confirm Close Msg"],
+      "5️⃣": ["waitlistOpenMsg", "Waitlist Open Msg"],
     };
     if (mapMsg[emoji]) {
       const [field, label] = mapMsg[emoji];
@@ -1681,10 +1980,18 @@ client.on("messageCreate", async (message) => {
   }
 
   if (trimmedStart.toLowerCase().startsWith("%register")) {
+    let cfg = loadConfig();
+
+    if (cfg.regChannelId && message.channel.id !== cfg.regChannelId) {
+      return message.reply(
+        `❌ Please send your registration in <#${cfg.regChannelId}>.`
+      );
+    }
+
     const parsed = parseRegisterMessage(trimmedStart);
     if (!parsed) {
       return message.reply(
-        "❌ Invalid registration format! Your team is not accepted without this exact format:\n" +
+        "❌ Invalid registration format! Use:\n" +
           "```\n" +
           "%register\n" +
           "Team Name\n" +
@@ -1694,7 +2001,6 @@ client.on("messageCreate", async (message) => {
       );
     }
 
-    let cfg = loadConfig();
     if (!cfg.enabled) {
       return message.reply("❌ Registrations are currently closed.");
     }
@@ -1705,6 +2011,16 @@ client.on("messageCreate", async (message) => {
 
     if (!managerMember) {
       return message.reply("❌ Mentioned manager was not found in this server.");
+    }
+
+    // If automateSlots is OFF (default), bot adds the Accept Reaction so staff accepts with 1 click
+    if (!cfg.automateSlots) {
+      const acceptRx =
+        extractEmojiNameForReaction(cfg.acceptEmoji) || DEFAULT_ACCEPT_REACTION;
+      await message.react(acceptRx).catch(async () => {
+        await message.react(DEFAULT_ACCEPT_REACTION).catch(() => {});
+      });
+      return;
     }
 
     const result = await assignTeamToSlot(message.guild, cfg, {
@@ -1761,17 +2077,32 @@ client.on("messageCreate", async (message) => {
     );
     if (!att) {
       return message.reply(
-        "Attach the results table template image and run `!set-template`."
+        "Attach your results table image and run `!set-template`."
       );
     }
     try {
       await saveTemplateFromAttachment(att);
       return message.reply(
-        "✅ Results table template (`template.png`) saved into the bot!"
+        "✅ Your results table (`template.png`) is saved! Now attach match screenshots with `!results` to generate the image."
       );
     } catch (err) {
       return message.reply(`❌ Could not save template: \`${err.message}\``);
     }
+  }
+
+  if (command === "set-accept-emoji") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    const rawEmoji = args.join(" ").trim();
+    if (!rawEmoji) {
+      return message.reply("Usage: `!set-accept-emoji <emoji ose :id:>`");
+    }
+    const formatted = normalizeCustomEmojiToken(rawEmoji, message.guild);
+    let cfg = loadConfig();
+    cfg.acceptEmoji = formatted;
+    cfg = saveConfig(cfg);
+    return message.reply(`✅ Team Accept Reaction Emoji set to ${formatted}.`);
   }
 
   if (command === "set-vip-emoji") {
@@ -1819,7 +2150,54 @@ client.on("messageCreate", async (message) => {
     let cfg = loadConfig();
     cfg.unconfirmEmoji = formatted;
     cfg = saveConfig(cfg);
+    await syncSlotsBoard(message.guild, cfg, message.channel);
     return message.reply(`✖️ Unconfirm emoji set to ${formatted}.`);
+  }
+
+  if (command === "set-waitlist-emoji") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    const rawEmoji = args.join(" ").trim();
+    if (!rawEmoji) {
+      return message.reply("Usage: `!set-waitlist-emoji <emoji ose :id:>`");
+    }
+    const formatted = normalizeCustomEmojiToken(rawEmoji, message.guild);
+    let cfg = loadConfig();
+    cfg.waitlistEmoji = formatted;
+    cfg.waitlistMessageId = "";
+    cfg = saveConfig(cfg);
+    cfg = await syncWaitlistChannel(message.guild, cfg, message.channel);
+    return message.reply(`📋 Waitlist reaction emoji set to ${formatted}.`);
+  }
+
+  if (command === "waitlist-open") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    let cfg = loadConfig();
+    cfg.waitlistEnabled = true;
+    cfg.waitlistOpen = true;
+    cfg.waitlistMessageId = "";
+    cfg = saveConfig(cfg);
+    cfg = await syncWaitlistChannel(message.guild, cfg, message.channel);
+    const wlCh = await resolveChannel(
+      message.guild,
+      cfg.waitlistChannelId,
+      message.channel
+    );
+    return message.reply(`🟢 Waitlist opened in ${wlCh}.`);
+  }
+
+  if (command === "waitlist-close") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    let cfg = loadConfig();
+    cfg.waitlistOpen = false;
+    cfg = saveConfig(cfg);
+    cfg = await syncWaitlistChannel(message.guild, cfg, message.channel);
+    return message.reply("🔴 Waitlist closed.");
   }
 
   if (command === "set-waitlist-role") {
@@ -2102,6 +2480,21 @@ client.on("messageCreate", async (message) => {
     );
   }
 
+  if (command === "reset-scores") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    let cfg = loadConfig();
+    for (const s of cfg.slots) {
+      s.wwcd = 0;
+      s.place = 0;
+      s.kills = 0;
+      s.total = 0;
+    }
+    cfg = saveConfig(cfg);
+    return message.reply("🧹 Reset WWCD, Place, Kills, and Total points for all slots.");
+  }
+
   if (command === "results") {
     if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
       return message.reply("You need `Manage Server` permission.");
@@ -2109,7 +2502,7 @@ client.on("messageCreate", async (message) => {
 
     const matchNum = args[0] ? `Match ${args[0]}` : "Overall";
     const statusMsg = await message.reply(
-      `📊 Preparing results for **${matchNum}**...`
+      `📊 Reading screenshots & preparing results for **${matchNum}**...`
     );
 
     let cfg = loadConfig();
@@ -2133,13 +2526,14 @@ client.on("messageCreate", async (message) => {
     const rowsData = cfg.slots
       .filter((s) => s.team || s.tag)
       .slice(0, 20)
+      .sort((a, b) => Number(b.total || 0) - Number(a.total || 0))
       .map((s, idx) => ({
         slot: idx + 1,
         team: s.tag
           ? `[${s.tag.replace(/^\[|\]$/g, "")}] ${s.team}`.trim()
           : s.team,
         wwcd: s.wwcd,
-        place: s.place || idx + 1,
+        place: s.place || 0,
         kills: s.kills,
         total: s.total,
       }));
@@ -2257,11 +2651,9 @@ client.on("messageCreate", async (message) => {
     let cfg = loadConfig();
     cfg.enabled = true;
     cfg = saveConfig(cfg);
+    await announceRegistrationState(message.guild, cfg, true, message.channel);
     await syncSlotsBoard(message.guild, cfg, message.channel);
-    const customOpen = renderCustomTemplate(cfg.openMsg, cfg);
-    return message.channel.send(
-      customOpen || `🟢 Registrations **OPENED** for **${cfg.title}**.`
-    );
+    return;
   }
 
   if (command === "close") {
@@ -2271,11 +2663,9 @@ client.on("messageCreate", async (message) => {
     let cfg = loadConfig();
     cfg.enabled = false;
     cfg = saveConfig(cfg);
+    await announceRegistrationState(message.guild, cfg, false, message.channel);
     await syncSlotsBoard(message.guild, cfg, message.channel);
-    const customClose = renderCustomTemplate(cfg.closeMsg, cfg);
-    return message.channel.send(
-      customClose || `🔴 Registrations **CLOSED** for **${cfg.title}**.`
-    );
+    return;
   }
 
   if (command === "scrim-slots") {
