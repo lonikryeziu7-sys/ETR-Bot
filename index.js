@@ -92,12 +92,31 @@ const pendingInputSessions = new Map();
 const menuViewByMessage = new Map();
 const activeConfirmMessages = new Set();
 
-function toConfirmedStyle(text) {
+function extractEmojiNameForReaction(token) {
+  if (!token) return "";
+  const customMatch = /^<a?:([A-Za-z0-9_]+):(\d{17,20})>$/.exec(token.trim());
+  if (customMatch) return customMatch[2];
+  return token.trim();
+}
+
+function isConfirmReactionEmoji(emojiName, cfg) {
+  if (CONFIRM_YES_EMOJIS.has(emojiName)) return true;
+  const customConfirmId = extractEmojiNameForReaction(cfg?.confirmEmoji);
+  return Boolean(customConfirmId && emojiName === customConfirmId);
+}
+
+function isUnconfirmReactionEmoji(emojiName, cfg) {
+  if (CONFIRM_NO_EMOJIS.has(emojiName)) return true;
+  const customUnconfirmId = extractEmojiNameForReaction(cfg?.unconfirmEmoji);
+  return Boolean(customUnconfirmId && emojiName === customUnconfirmId);
+}
+
+function toConfirmedStyle(text, confirmBadge = "✅") {
   if (!text) return "";
   const transformed = Array.from(text)
     .map((ch) => BOLD_SANS_MAP[ch] || ch)
     .join("");
-  return `**${transformed}** ✅`;
+  return `**${transformed}** ${confirmBadge}`;
 }
 
 function normalizeCustomEmojiToken(raw, guild = null) {
@@ -126,9 +145,16 @@ function normalizeCustomEmojiToken(raw, guild = null) {
   return trimmed;
 }
 
+function getVipEmoji(cfg = null, guild = null) {
+  if (cfg?.vipEmoji && cfg.vipEmoji.trim()) {
+    return normalizeCustomEmojiToken(cfg.vipEmoji, guild);
+  }
+  return "👑";
+}
+
 function getSlotEmoji(num, cfg = null, isVipSlot = false, guild = null) {
   if (isVipSlot && cfg && !cfg.disableVipEmoji) {
-    return "👑";
+    return getVipEmoji(cfg, guild);
   }
   const customMap =
     cfg?.slotEmojis && typeof cfg.slotEmojis === "object"
@@ -358,6 +384,13 @@ function normalizeConfig(raw) {
       safeRaw.resultFontColor.trim()
         ? safeRaw.resultFontColor.trim()
         : "#141414",
+    vipEmoji: typeof safeRaw.vipEmoji === "string" ? safeRaw.vipEmoji.trim() : "",
+    confirmEmoji:
+      typeof safeRaw.confirmEmoji === "string" ? safeRaw.confirmEmoji.trim() : "",
+    unconfirmEmoji:
+      typeof safeRaw.unconfirmEmoji === "string"
+        ? safeRaw.unconfirmEmoji.trim()
+        : "",
     slotsMessageId:
       typeof safeRaw.slotsMessageId === "string"
         ? safeRaw.slotsMessageId.trim()
@@ -485,11 +518,14 @@ async function clearAllScrimRolesForUser(guild, cfg, userId) {
   }
 }
 
-function formatSlotEntryText(s) {
+function formatSlotEntryText(s, cfg = null, guild = null) {
   const rawLabel = s.tag
     ? `[${s.tag.replace(/^\[|\]$/g, "")}] ${s.team}`.trim()
     : s.team;
-  const displayTeam = s.confirmed ? toConfirmedStyle(rawLabel) : rawLabel;
+  const badge = cfg?.confirmEmoji
+    ? normalizeCustomEmojiToken(cfg.confirmEmoji, guild)
+    : "✅";
+  const displayTeam = s.confirmed ? toConfirmedStyle(rawLabel, badge) : rawLabel;
   const vipTag = s.isVip ? " [VIP]" : "";
   const userPart = s.userId ? `<@${s.userId}>` : "";
   return `${displayTeam}${vipTag} ${userPart}`.trim();
@@ -517,7 +553,7 @@ function buildSlotsPlainMessage(cfg, guild = null) {
   for (const s of cfg.slots) {
     const emoji = getSlotEmoji(s.slot, cfg, s.isVip, guild);
     if (s.team || s.userId) {
-      lines.push(`${emoji} ${formatSlotEntryText(s)}`);
+      lines.push(`${emoji} ${formatSlotEntryText(s, cfg, guild)}`);
     } else if (s.isVip) {
       lines.push(`${emoji} - [VIP]`);
     } else {
@@ -725,6 +761,7 @@ function buildReactionConfigEmbed(cfg, view = "main") {
   }
 
   const customEmojiCount = Object.keys(cfg.slotEmojis || {}).length;
+  const templateStatus = fs.existsSync(TEMPLATE_PATH) ? "Saved" : "Not uploaded";
 
   return new EmbedBuilder()
     .setTitle(`🛠️ Management Panel (${cfg.title})`)
@@ -737,7 +774,7 @@ function buildReactionConfigEmbed(cfg, view = "main") {
         `4️⃣ **Scrim Days & Time (${cfg.timezone})**\nCurrent: \`${formatScheduleLabel(cfg)}\`\n\n` +
         `5️⃣ **Messages**\nCustomize open/close registration & confirmation messages\n\n` +
         `6️⃣ **Waitlist**\nStatus: \`${cfg.waitlistEnabled ? `ON (${cfg.waitlist.length})` : "OFF"}\`\n\n` +
-        `7️⃣ **Result & Slot Emojis**\nFont: \`${cfg.resultFontColor}\` • Custom Slot Emojis: \`${customEmojiCount}\`\n\n` +
+        `7️⃣ **Results & Emojis**\nTemplate: \`${templateStatus}\` • Slot Emojis: \`${customEmojiCount}\` • VIP: ${cfg.vipEmoji || "👑"}\n\n` +
         `8️⃣ **Waitlist Role**\nRole: ${cfg.waitlistRoleId ? `<@&${cfg.waitlistRoleId}>` : "Not set"}\n\n` +
         `9️⃣ **Reset Slots**\nClear all claimed slots & waitlist\n\n` +
         `🔟 **Publish / Sync Slots**\nPost or update plain-text slots & waitlist board`
@@ -800,6 +837,27 @@ async function promptTextSetting(channel, userId, configMsg, promptText, onValue
   });
 }
 
+async function reactConfirmPair(message, cfg) {
+  const customYesId = extractEmojiNameForReaction(cfg?.confirmEmoji);
+  const customNoId = extractEmojiNameForReaction(cfg?.unconfirmEmoji);
+
+  if (customYesId) {
+    await message.react(customYesId).catch(async () => {
+      await message.react(DEFAULT_YES_REACTION).catch(() => {});
+    });
+  } else {
+    await message.react(DEFAULT_YES_REACTION).catch(() => {});
+  }
+
+  if (customNoId) {
+    await message.react(customNoId).catch(async () => {
+      await message.react(DEFAULT_NO_REACTION).catch(() => {});
+    });
+  } else {
+    await message.react(DEFAULT_NO_REACTION).catch(() => {});
+  }
+}
+
 async function startConfirmationPhase(guild, channel, minutes = 15) {
   let cfg = loadConfig();
   const safeMins =
@@ -818,8 +876,7 @@ async function startConfirmationPhase(guild, channel, minutes = 15) {
       .catch(() => null);
     if (slotsMsg) {
       activeConfirmMessages.add(slotsMsg.id);
-      await slotsMsg.react(DEFAULT_YES_REACTION).catch(() => {});
-      await slotsMsg.react(DEFAULT_NO_REACTION).catch(() => {});
+      await reactConfirmPair(slotsMsg, cfg);
     }
   }
 
@@ -829,18 +886,24 @@ async function startConfirmationPhase(guild, channel, minutes = 15) {
     deadlineUnix: unixDeadline,
   });
 
+  const yesLabel = cfg.confirmEmoji
+    ? normalizeCustomEmojiToken(cfg.confirmEmoji, guild)
+    : DEFAULT_YES_REACTION;
+  const noLabel = cfg.unconfirmEmoji
+    ? normalizeCustomEmojiToken(cfg.unconfirmEmoji, guild)
+    : DEFAULT_NO_REACTION;
+
   const body =
     customText ||
     `⏳ **SLOT CONFIRMATION STARTED** (${safeMins} min — deadline <t:${unixDeadline}:R>)\n` +
-      `React with **${DEFAULT_YES_REACTION}** to confirm your slot or **${DEFAULT_NO_REACTION}** to cancel and remove your role.`;
+      `React with **${yesLabel}** to confirm your slot or **${noLabel}** to cancel and remove your role.`;
 
   if (targetChannel) {
     const confirmMsg = await targetChannel.send({
       content: body.slice(0, 2000),
     });
     activeConfirmMessages.add(confirmMsg.id);
-    await confirmMsg.react(DEFAULT_YES_REACTION).catch(() => {});
-    await confirmMsg.react(DEFAULT_NO_REACTION).catch(() => {});
+    await reactConfirmPair(confirmMsg, cfg);
   }
 
   return cfg;
@@ -1076,6 +1139,28 @@ async function generateResultsImage(cfg, rowsData) {
   return canvas.toBuffer("image/png");
 }
 
+function buildResultsSummaryMessage(cfg, rowsData, matchNum) {
+  const sorted = [...rowsData].sort(
+    (a, b) => Number(b.total || 0) - Number(a.total || 0)
+  );
+  const medals = ["🥇", "🥈", "🥉"];
+  const topLines = sorted.slice(0, 3).map((r, idx) => {
+    const cleanTeam = String(r.team)
+      .replace(/^\[[^\]]+\]\s*/, "")
+      .trim();
+    return `${medals[idx]} **${cleanTeam}** (${r.total} pts)`;
+  });
+
+  const roleMention = cfg.roleId ? `<@&${cfg.roleId}>` : "";
+  const parts = [
+    `**RESULTS OF ${cfg.title.toUpperCase()} — ${matchNum.toUpperCase()}**`,
+    topLines.length > 0 ? topLines.join("\n") : "",
+    roleMention,
+  ].filter(Boolean);
+
+  return parts.join("\n\n").slice(0, 2000);
+}
+
 function updateScoresFromOcr(cfg, ocrText) {
   const rawLines = ocrText
     .split(/\r?\n/)
@@ -1122,6 +1207,15 @@ function updateScoresFromOcr(cfg, ocrText) {
   }
 }
 
+async function saveTemplateFromAttachment(attachment) {
+  const res = await fetch(attachment.url);
+  if (!res.ok) {
+    throw new Error(`Failed to download template image (${res.status})`);
+  }
+  const arrayBuf = await res.arrayBuffer();
+  fs.writeFileSync(TEMPLATE_PATH, Buffer.from(arrayBuf));
+}
+
 client.once("ready", () => {
   loadConfig();
   runScheduledCheck().catch(() => {});
@@ -1141,19 +1235,19 @@ client.on("messageReactionAdd", async (reaction, user) => {
   const msg = reaction.message;
   if (!msg || !msg.guild) return;
 
-  const emoji = reaction.emoji.name;
+  const emoji = reaction.emoji.id || reaction.emoji.name;
   let cfg = loadConfig();
+
+  const isConfirmAction = isConfirmReactionEmoji(emoji, cfg);
+  const isUnconfirmAction = isUnconfirmReactionEmoji(emoji, cfg);
 
   const isConfirmMsg =
     activeConfirmMessages.has(msg.id) ||
     (cfg.confirmActive &&
-      (CONFIRM_YES_EMOJIS.has(emoji) || CONFIRM_NO_EMOJIS.has(emoji)) &&
+      (isConfirmAction || isUnconfirmAction) &&
       (msg.id === cfg.slotsMessageId || msg.author?.id === client.user.id));
 
-  if (
-    isConfirmMsg &&
-    (CONFIRM_YES_EMOJIS.has(emoji) || CONFIRM_NO_EMOJIS.has(emoji))
-  ) {
+  if (isConfirmMsg && (isConfirmAction || isUnconfirmAction)) {
     await reaction.users.remove(user.id).catch(() => {});
     const slot = cfg.slots.find((s) => s.userId === user.id);
     if (!slot) {
@@ -1164,7 +1258,7 @@ client.on("messageReactionAdd", async (reaction, user) => {
       return;
     }
 
-    if (CONFIRM_YES_EMOJIS.has(emoji)) {
+    if (isConfirmAction) {
       slot.confirmed = true;
       cfg = saveConfig(cfg);
       await syncSlotsBoard(msg.guild, cfg, msg.channel);
@@ -1175,7 +1269,7 @@ client.on("messageReactionAdd", async (reaction, user) => {
       return;
     }
 
-    if (CONFIRM_NO_EMOJIS.has(emoji)) {
+    if (isUnconfirmAction) {
       const freedNum = slot.slot;
       await clearAllScrimRolesForUser(msg.guild, cfg, user.id);
       slot.team = "";
@@ -1656,6 +1750,78 @@ client.on("messageCreate", async (message) => {
     return;
   }
 
+  if (command === "set-template") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    const att = message.attachments.find((a) =>
+      a.contentType
+        ? a.contentType.startsWith("image/")
+        : /\.(png|jpe?g|webp)$/i.test(a.name || "")
+    );
+    if (!att) {
+      return message.reply(
+        "Attach the results table template image and run `!set-template`."
+      );
+    }
+    try {
+      await saveTemplateFromAttachment(att);
+      return message.reply(
+        "✅ Results table template (`template.png`) saved into the bot!"
+      );
+    } catch (err) {
+      return message.reply(`❌ Could not save template: \`${err.message}\``);
+    }
+  }
+
+  if (command === "set-vip-emoji") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    const rawEmoji = args.join(" ").trim();
+    if (!rawEmoji) {
+      return message.reply("Usage: `!set-vip-emoji <emoji ose :id:>`");
+    }
+    const formatted = normalizeCustomEmojiToken(rawEmoji, message.guild);
+    let cfg = loadConfig();
+    cfg.vipEmoji = formatted;
+    cfg.disableVipEmoji = false;
+    cfg = saveConfig(cfg);
+    await syncSlotsBoard(message.guild, cfg, message.channel);
+    return message.reply(`👑 VIP slot emoji set to ${formatted}.`);
+  }
+
+  if (command === "set-confirm-emoji") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    const rawEmoji = args.join(" ").trim();
+    if (!rawEmoji) {
+      return message.reply("Usage: `!set-confirm-emoji <emoji ose :id:>`");
+    }
+    const formatted = normalizeCustomEmojiToken(rawEmoji, message.guild);
+    let cfg = loadConfig();
+    cfg.confirmEmoji = formatted;
+    cfg = saveConfig(cfg);
+    await syncSlotsBoard(message.guild, cfg, message.channel);
+    return message.reply(`✅ Confirm emoji set to ${formatted}.`);
+  }
+
+  if (command === "set-unconfirm-emoji") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    const rawEmoji = args.join(" ").trim();
+    if (!rawEmoji) {
+      return message.reply("Usage: `!set-unconfirm-emoji <emoji ose :id:>`");
+    }
+    const formatted = normalizeCustomEmojiToken(rawEmoji, message.guild);
+    let cfg = loadConfig();
+    cfg.unconfirmEmoji = formatted;
+    cfg = saveConfig(cfg);
+    return message.reply(`✖️ Unconfirm emoji set to ${formatted}.`);
+  }
+
   if (command === "set-waitlist-role") {
     if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
       return message.reply("You need `Manage Server` permission.");
@@ -1984,16 +2150,35 @@ client.on("messageCreate", async (message) => {
       message.channel
     );
 
-    const renderedPng = await generateResultsImage(cfg, rowsData);
-    if (renderedPng) {
-      const file = new AttachmentBuilder(renderedPng, {
-        name: "overall-results.png",
-      });
-      await resultsCh.send({
-        content: `🏆 **${cfg.title} — ${matchNum.toUpperCase()} RESULTS**`,
-        files: [file],
-      });
-      return statusMsg.edit(`✅ Results image posted in ${resultsCh}.`);
+    const summaryText = buildResultsSummaryMessage(cfg, rowsData, matchNum);
+
+    if (!CanvasLib) {
+      await statusMsg.edit(
+        "⚠️ `@napi-rs/canvas` is not installed. Posting text fallback instead."
+      );
+    } else if (!fs.existsSync(TEMPLATE_PATH)) {
+      await statusMsg.edit(
+        "⚠️ No template saved yet. Attach your table image and run `!set-template` first."
+      );
+    } else {
+      try {
+        const renderedPng = await generateResultsImage(cfg, rowsData);
+        if (renderedPng) {
+          const file = new AttachmentBuilder(renderedPng, {
+            name: "overall-results.png",
+          });
+          await resultsCh.send({
+            content: summaryText,
+            files: [file],
+          });
+          return statusMsg.edit(`✅ Results image posted in ${resultsCh}.`);
+        }
+      } catch (err) {
+        console.error("Error generating results image:", err);
+        await statusMsg.edit(
+          `⚠️ Image generation failed: \`${err.message}\`. Posting text fallback.`
+        );
+      }
     }
 
     const textBoard =
@@ -2007,11 +2192,7 @@ client.on("messageCreate", async (message) => {
         : "No teams found in slots.";
 
     await resultsCh.send({
-      content:
-        `__**${cfg.title} — ${matchNum.toUpperCase()} RESULTS**__\n\n${textBoard}`.slice(
-          0,
-          2000
-        ),
+      content: `${summaryText}\n\n${textBoard}`.slice(0, 2000),
     });
 
     return statusMsg.edit(`✅ Results posted in ${resultsCh}.`);
@@ -2035,7 +2216,7 @@ client.on("messageCreate", async (message) => {
     const listText = unconfirmed
       .map(
         (s) =>
-          `${getSlotEmoji(s.slot, cfg, s.isVip, message.guild)} ${formatSlotEntryText(s)}`
+          `${getSlotEmoji(s.slot, cfg, s.isVip, message.guild)} ${formatSlotEntryText(s, cfg, message.guild)}`
       )
       .join("\n");
     return message.reply(
