@@ -5,13 +5,9 @@ const http = require("http");
 const {
   Client,
   GatewayIntentBits,
-  EmbedBuilder,
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
-  ModalBuilder,
-  TextInputBuilder,
-  TextInputStyle,
   ChannelType,
   PermissionsBitField,
 } = require("discord.js");
@@ -114,6 +110,12 @@ function isWithinScheduleWindow(openTime, closeTime, tz) {
   return now >= o || now < c;
 }
 
+function extractId(input) {
+  if (!input) return "";
+  const match = /(\d{17,20})/.exec(String(input).trim());
+  return match ? match[1] : "";
+}
+
 function normalizeConfig(raw) {
   const maxSlots =
     Number.isInteger(raw.maxSlots) && raw.maxSlots >= 1 && raw.maxSlots <= 100
@@ -144,6 +146,11 @@ function normalizeConfig(raw) {
         }))
     : [];
 
+  const logos =
+    raw.logos && typeof raw.logos === "object" && !Array.isArray(raw.logos)
+      ? raw.logos
+      : {};
+
   const acceptedCount = slots.filter((s) => Boolean(s.team || s.userId)).length;
 
   return {
@@ -173,6 +180,8 @@ function normalizeConfig(raw) {
       typeof raw.staffChannelId === "string" ? raw.staffChannelId.trim() : "",
     slotsChannelId:
       typeof raw.slotsChannelId === "string" ? raw.slotsChannelId.trim() : "",
+    logoChannelId:
+      typeof raw.logoChannelId === "string" ? raw.logoChannelId.trim() : "",
     slotsMessageId:
       typeof raw.slotsMessageId === "string" ? raw.slotsMessageId.trim() : "",
     confirmActive: Boolean(raw.confirmActive),
@@ -184,6 +193,7 @@ function normalizeConfig(raw) {
         : 15,
     slots,
     waitlist,
+    logos,
   };
 }
 
@@ -200,12 +210,14 @@ function loadConfig() {
       roleId: "",
       staffChannelId: "",
       slotsChannelId: "",
+      logoChannelId: "",
       slotsMessageId: "",
       confirmActive: false,
       confirmDeadline: 0,
       confirmMinutes: 15,
       slots: buildEmptySlots(24),
       waitlist: [],
+      logos: {},
     });
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(defaultConfig, null, 2));
     return defaultConfig;
@@ -227,6 +239,16 @@ function formatScheduleLabel(cfg) {
     return "Manual (No schedule set)";
   }
   return `${cfg.openTime || "00:00"} – ${cfg.closeTime || "23:59"} (${cfg.timezone})`;
+}
+
+async function resolveChannel(guild, channelId, fallbackChannel = null) {
+  if (channelId) {
+    const ch =
+      guild.channels.cache.get(channelId) ||
+      (await guild.channels.fetch(channelId).catch(() => null));
+    if (ch) return ch;
+  }
+  return fallbackChannel;
 }
 
 async function removeScrimRoleById(guild, userId, roleId) {
@@ -282,12 +304,11 @@ function buildSlotsPlainMessage(cfg) {
 }
 
 async function syncSlotsBoard(guild, cfg, fallbackChannel = null) {
-  const targetChannel =
-    (cfg.slotsChannelId &&
-      (guild.channels.cache.get(cfg.slotsChannelId) ||
-        (await guild.channels.fetch(cfg.slotsChannelId).catch(() => null)))) ||
-    fallbackChannel;
-
+  const targetChannel = await resolveChannel(
+    guild,
+    cfg.slotsChannelId,
+    fallbackChannel
+  );
   if (!targetChannel) return cfg;
 
   const content = buildSlotsPlainMessage(cfg);
@@ -305,100 +326,6 @@ async function syncSlotsBoard(guild, cfg, fallbackChannel = null) {
   const sent = await targetChannel.send({ content });
   cfg.slotsMessageId = sent.id;
   return saveConfig(cfg);
-}
-
-function buildConfigEmbed(cfg) {
-  const roleText = cfg.roleId
-    ? `<@&${cfg.roleId}> (\`${cfg.roleId}\`)`
-    : "Not set";
-  const staffChannelText = cfg.staffChannelId
-    ? `<#${cfg.staffChannelId}> (\`${cfg.staffChannelId}\`)`
-    : "Current channel";
-  const slotsChannelText = cfg.slotsChannelId
-    ? `<#${cfg.slotsChannelId}> (\`${cfg.slotsChannelId}\`)`
-    : "Current channel";
-
-  const confirmStatus = cfg.confirmActive
-    ? `🟢 Active (until <t:${Math.floor(cfg.confirmDeadline / 1000)}:t>)`
-    : `⚪ Inactive (${cfg.confirmMinutes}m default)`;
-
-  return new EmbedBuilder()
-    .setTitle("⚙️ Scrims Configuration Panel")
-    .setDescription(
-      "Register format: `%register` + **Team Name** + **Team Tag** + **@manager**."
-    )
-    .addFields(
-      { name: "Scrim Title", value: `**${cfg.title}**`, inline: true },
-      {
-        name: "Slots",
-        value: `**${cfg.acceptedCount} / ${cfg.maxSlots}**`,
-        inline: true,
-      },
-      {
-        name: "Registrations",
-        value: cfg.enabled ? "🟢 Open" : "🔴 Closed",
-        inline: true,
-      },
-      {
-        name: "Waitlist Mode",
-        value: cfg.waitlistEnabled
-          ? `✅ Enabled (${cfg.waitlist.length})`
-          : "⛔ Disabled",
-        inline: true,
-      },
-      {
-        name: "Confirmation Timer",
-        value: confirmStatus,
-        inline: true,
-      },
-      {
-        name: "Scheduled Window",
-        value: formatScheduleLabel(cfg),
-        inline: true,
-      },
-      { name: "Accepted Role ID", value: roleText, inline: false },
-      { name: "Staff Channel", value: staffChannelText, inline: false },
-      { name: "Slots List Channel", value: slotsChannelText, inline: false }
-    )
-    .setColor(0x5865f2);
-}
-
-function buildConfigRows(cfg) {
-  const row1 = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId("scrim_cfg_modal")
-      .setLabel("Configure Scrim & Role")
-      .setStyle(ButtonStyle.Primary),
-    new ButtonBuilder()
-      .setCustomId("scrim_schedule_modal")
-      .setLabel("Schedule Time")
-      .setStyle(ButtonStyle.Secondary),
-    new ButtonBuilder()
-      .setCustomId("scrim_toggle")
-      .setLabel(cfg.enabled ? "Close Registrations" : "Open Registrations")
-      .setStyle(cfg.enabled ? ButtonStyle.Danger : ButtonStyle.Success)
-  );
-
-  const row2 = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId("scrim_start_confirm")
-      .setLabel("Start Slot Confirm")
-      .setStyle(ButtonStyle.Primary),
-    new ButtonBuilder()
-      .setCustomId("scrim_waitlist_toggle")
-      .setLabel(cfg.waitlistEnabled ? "Disable Waitlist" : "Enable Waitlist")
-      .setStyle(cfg.waitlistEnabled ? ButtonStyle.Secondary : ButtonStyle.Primary),
-    new ButtonBuilder()
-      .setCustomId("scrim_reset_slots")
-      .setLabel("Reset Slots")
-      .setStyle(ButtonStyle.Danger),
-    new ButtonBuilder()
-      .setCustomId("scrim_post_slots_board")
-      .setLabel("Publish / Refresh Slots")
-      .setStyle(ButtonStyle.Success)
-  );
-
-  return [row1, row2];
 }
 
 function buildConfirmActionRow() {
@@ -423,13 +350,9 @@ async function startConfirmationPhase(guild, channel, minutes = 15) {
   cfg.confirmDeadline = Date.now() + safeMins * 60 * 1000;
   cfg = saveConfig(cfg);
 
-  const targetChannel =
-    (cfg.slotsChannelId &&
-      (guild.channels.cache.get(cfg.slotsChannelId) ||
-        (await guild.channels.fetch(cfg.slotsChannelId).catch(() => null)))) ||
-    channel;
-
+  const targetChannel = await resolveChannel(guild, cfg.slotsChannelId, channel);
   const unixDeadline = Math.floor(cfg.confirmDeadline / 1000);
+
   await targetChannel.send({
     content:
       `⏳ **SLOT CONFIRMATION STARTED** (${safeMins} min — deadline <t:${unixDeadline}:R>)\n` +
@@ -534,6 +457,45 @@ function parseRegisterMessage(content) {
   };
 }
 
+// Parses %logo [teamName] [logo]
+function parseLogoMessage(content) {
+  const lines = content
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+
+  if (lines[0].toLowerCase() !== "%logo") return null;
+
+  if (lines.length >= 3) {
+    return {
+      mode: "set",
+      teamName: lines[1].replace(/^\[|\]$/g, "").trim(),
+      logo: lines.slice(2).join(" ").trim(),
+    };
+  }
+
+  if (lines.length === 2) {
+    const singleRest = lines[1].trim();
+    const parts = singleRest.split(/\s+/);
+    if (parts.length >= 2 && /^https?:\/\//i.test(parts[parts.length - 1])) {
+      const logo = parts.pop();
+      const teamName = parts.join(" ").replace(/^\[|\]$/g, "").trim();
+      return { mode: "set", teamName, logo };
+    }
+    return {
+      mode: "get",
+      teamName: singleRest.replace(/^\[|\]$/g, "").trim(),
+    };
+  }
+
+  const afterCmd = lines[0].slice("%logo".length).trim();
+  if (!afterCmd) return null;
+  return {
+    mode: "get",
+    teamName: afterCmd.replace(/^\[|\]$/g, "").trim(),
+  };
+}
+
 client.once("ready", () => {
   loadConfig();
   runScheduledCheck().catch(() => {});
@@ -549,6 +511,37 @@ client.on("messageCreate", async (message) => {
   if (message.author.bot || !message.guild) return;
 
   const trimmedStart = message.content.trimStart();
+
+  // %logo command (get or set team logo)
+  if (trimmedStart.toLowerCase().startsWith("%logo")) {
+    const parsedLogo = parseLogoMessage(trimmedStart);
+    if (!parsedLogo || !parsedLogo.teamName) {
+      return message.reply(
+        "Use:\n```\n%logo\nTeam Name\n```\nor to save:\n```\n%logo\nTeam Name\nLogo Link / Emoji\n```"
+      );
+    }
+
+    let cfg = loadConfig();
+    const key = parsedLogo.teamName.toLowerCase();
+
+    if (parsedLogo.mode === "set") {
+      cfg.logos[key] = parsedLogo.logo;
+      cfg = saveConfig(cfg);
+      return message.reply(
+        `✅ Saved logo for **${parsedLogo.teamName}**: ${parsedLogo.logo}`
+      );
+    }
+
+    const foundLogo = cfg.logos[key];
+    if (!foundLogo) {
+      return message.reply(
+        `❌ No logo found for **${parsedLogo.teamName}**.`
+      );
+    }
+    return message.reply(
+      `🛡️ **${parsedLogo.teamName}** logo:\n${foundLogo}`
+    );
+  }
 
   // Strict %register registration format
   if (trimmedStart.toLowerCase().startsWith("%register")) {
@@ -580,31 +573,14 @@ client.on("messageCreate", async (message) => {
       return message.reply("❌ Mentioned manager was not found in this server.");
     }
 
-    const targetChannel =
-      (cfg.staffChannelId &&
-        message.guild.channels.cache.get(cfg.staffChannelId)) ||
-      message.channel;
+    const targetChannel = await resolveChannel(
+      message.guild,
+      cfg.staffChannelId,
+      message.channel
+    );
 
     const encodedTag = encodeURIComponent(parsed.teamTag);
     const encodedTeam = encodeURIComponent(parsed.teamName);
-
-    const appEmbed = new EmbedBuilder()
-      .setTitle(
-        slotsFull
-          ? `📋 New Waitlist Registration — ${cfg.title}`
-          : `📋 New Registration — ${cfg.title}`
-      )
-      .addFields(
-        { name: "Team Name", value: `**${parsed.teamName}**`, inline: true },
-        { name: "Team Tag", value: `**[${parsed.teamTag}]**`, inline: true },
-        {
-          name: "Manager",
-          value: `<@${parsed.managerId}> (\`${parsed.managerId}\`)`,
-          inline: false,
-        }
-      )
-      .setColor(slotsFull ? 0x3b82f6 : 0xf59e0b)
-      .setTimestamp();
 
     const decisionRow = new ActionRowBuilder().addComponents(
       new ButtonBuilder()
@@ -619,8 +595,13 @@ client.on("messageCreate", async (message) => {
         .setStyle(ButtonStyle.Danger)
     );
 
+    const labelType = slotsFull ? "WAITLIST REGISTRATION" : "NEW REGISTRATION";
     await targetChannel.send({
-      embeds: [appEmbed],
+      content:
+        `📋 **${labelType} — ${cfg.title}**\n` +
+        `• **Team Name:** ${parsed.teamName}\n` +
+        `• **Team Tag:** [${parsed.teamTag}]\n` +
+        `• **Manager:** <@${parsed.managerId}> (\`${parsed.managerId}\`)`,
       components: [decisionRow],
     });
 
@@ -633,6 +614,66 @@ client.on("messageCreate", async (message) => {
 
   const args = message.content.slice(PREFIX.length).trim().split(/ +/);
   const command = args.shift().toLowerCase();
+
+  // !miss-[match] (e.g. !miss-2)
+  const missMatch = /^miss-(\d+)$/.exec(command);
+  if (missMatch) {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply(
+        "You need `Manage Server` permission to check missing teams."
+      );
+    }
+    const matchNum = missMatch[1];
+    const cfg = loadConfig();
+    const unconfirmed = cfg.slots.filter(
+      (s) => (s.team || s.userId) && !s.confirmed
+    );
+    if (unconfirmed.length === 0) {
+      return message.reply(
+        `✅ Match **#${matchNum}**: All claimed slots are confirmed (0 missing).`
+      );
+    }
+    const listText = unconfirmed
+      .map((s) => `${getSlotEmoji(s.slot)} ${formatSlotEntryText(s)}`)
+      .join("\n");
+    return message.reply(
+      `⚠️ **Match #${matchNum} — Unconfirmed / Missing (${unconfirmed.length}):**\n${listText}`
+    );
+  }
+
+  // !open-@role or !close-@role
+  const openRoleMatch = /^open-(.+)$/.exec(command);
+  const closeRoleMatch = /^close-(.+)$/.exec(command);
+
+  if (openRoleMatch || closeRoleMatch) {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply(
+        "You need `Manage Server` permission for this command."
+      );
+    }
+    const rawRoleArg = (openRoleMatch ? openRoleMatch[1] : closeRoleMatch[1]).trim();
+    const roleId = extractId(rawRoleArg);
+    const role = roleId
+      ? message.guild.roles.cache.get(roleId)
+      : message.guild.roles.cache.find(
+          (r) => r.name.toLowerCase() === rawRoleArg.toLowerCase()
+        );
+
+    if (!role) {
+      return message.reply(`❌ Role \`${rawRoleArg}\` not found.`);
+    }
+
+    const isOpenRole = Boolean(openRoleMatch);
+    await message.channel.permissionOverwrites.edit(role, {
+      SendMessages: isOpenRole ? true : false,
+    });
+
+    return message.reply(
+      isOpenRole
+        ? `🔓 Channel unlocked for role ${role}.`
+        : `🔒 Channel locked for role ${role}.`
+    );
+  }
 
   if (command === "ping") {
     return message.reply(`Pong! Latency is **${client.ws.ping}ms**.`);
@@ -725,11 +766,6 @@ client.on("messageCreate", async (message) => {
       );
     }
 
-    const embed = new EmbedBuilder()
-      .setTitle("Support / Tickets")
-      .setDescription("Click the button below to open a private ticket with staff.")
-      .setColor(0x5865f2);
-
     const row = new ActionRowBuilder().addComponents(
       new ButtonBuilder()
         .setCustomId("open_ticket")
@@ -737,21 +773,238 @@ client.on("messageCreate", async (message) => {
         .setStyle(ButtonStyle.Primary)
     );
 
-    return message.channel.send({ embeds: [embed], components: [row] });
+    return message.channel.send({
+      content:
+        "🎫 **Support / Tickets**\nClick below to open a private ticket with staff.",
+      components: [row],
+    });
   }
 
-  if (command === "scrim-setup") {
+  // !init -> command-only server/scrim config status
+  if (command === "init") {
     if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
       return message.reply(
-        "You need `Manage Server` permission to configure scrims."
+        "You need `Manage Server` permission to initialize/view config."
       );
     }
 
+    let cfg = loadConfig();
+    if (!cfg.staffChannelId) {
+      cfg.staffChannelId = message.channel.id;
+      cfg = saveConfig(cfg);
+    }
+
+    return message.reply(
+      `✅ **ETR-Bot Initialized**\n` +
+        `• **Title:** ${cfg.title}\n` +
+        `• **Slots:** ${cfg.acceptedCount}/${cfg.maxSlots}\n` +
+        `• **Registrations:** ${cfg.enabled ? "OPEN" : "CLOSED"}\n` +
+        `• **Waitlist:** ${cfg.waitlistEnabled ? `ON (${cfg.waitlist.length})` : "OFF"}\n` +
+        `• **Schedule:** ${formatScheduleLabel(cfg)}\n` +
+        `• **Role ID:** ${cfg.roleId || "Not set"}\n` +
+        `• **Staff Channel:** ${cfg.staffChannelId ? `<#${cfg.staffChannelId}>` : "Not set"}\n` +
+        `• **Slots Channel:** ${cfg.slotsChannelId ? `<#${cfg.slotsChannelId}>` : "Current"}\n` +
+        `• **Logo Channel:** ${cfg.logoChannelId ? `<#${cfg.logoChannelId}>` : "Not set"}`
+    );
+  }
+
+  if (command === "set-title") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    const newTitle = args.join(" ").trim();
+    if (!newTitle) {
+      return message.reply("Usage: `!set-title Scrim 24 SLOT`");
+    }
+    let cfg = loadConfig();
+    cfg.title = newTitle;
+    cfg = saveConfig(cfg);
+    cfg = await syncSlotsBoard(message.guild, cfg, message.channel);
+    return message.reply(`✅ Scrim title set to **${cfg.title}**.`);
+  }
+
+  if (command === "set-slots") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    const count = parseInt(args[0], 10);
+    if (isNaN(count) || count < 1 || count > 100) {
+      return message.reply("Usage: `!set-slots <1-100>` (e.g. `!set-slots 24`)");
+    }
+    let cfg = loadConfig();
+    const oldMax = cfg.maxSlots;
+    cfg.maxSlots = count;
+    if (count > oldMax) {
+      for (let i = oldMax + 1; i <= count; i++) {
+        cfg.slots.push({ slot: i, team: "", tag: "", userId: "", confirmed: false });
+      }
+    } else if (count < oldMax) {
+      cfg.slots = cfg.slots.slice(0, count);
+    }
+    cfg = saveConfig(cfg);
+    cfg = await syncSlotsBoard(message.guild, cfg, message.channel);
+    return message.reply(`✅ Max slots set to **${cfg.maxSlots}**.`);
+  }
+
+  if (command === "set-role") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    const roleId = extractId(args[0]);
+    if (!roleId) {
+      return message.reply("Usage: `!set-role <@role or RoleID>`");
+    }
+    let cfg = loadConfig();
+    cfg.roleId = roleId;
+    cfg = saveConfig(cfg);
+    return message.reply(`✅ Scrim role set to <@&${roleId}> (\`${roleId}\`).`);
+  }
+
+  if (command === "set-staff-ch") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    const chId = extractId(args[0]) || message.channel.id;
+    let cfg = loadConfig();
+    cfg.staffChannelId = chId;
+    cfg = saveConfig(cfg);
+    return message.reply(`✅ Staff channel set to <#${chId}>.`);
+  }
+
+  if (command === "set-slots-ch") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    const chId = extractId(args[0]) || message.channel.id;
+    let cfg = loadConfig();
+    cfg.slotsChannelId = chId;
+    cfg.slotsMessageId = "";
+    cfg = saveConfig(cfg);
+    cfg = await syncSlotsBoard(message.guild, cfg, message.channel);
+    return message.reply(`✅ Slots list channel set to <#${chId}>.`);
+  }
+
+  if (command === "set-logo-ch") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    const chId = extractId(args[0]) || message.channel.id;
+    let cfg = loadConfig();
+    cfg.logoChannelId = chId;
+    cfg = saveConfig(cfg);
+    return message.reply(`✅ Team logo channel set to <#${chId}>.`);
+  }
+
+  if (command === "set-schedule") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    let cfg = loadConfig();
+    if (!args[0] || args[0].toLowerCase() === "off") {
+      cfg.openTime = "";
+      cfg.closeTime = "";
+      cfg = saveConfig(cfg);
+      return message.reply("✅ Scheduled registration window cleared (Manual mode).");
+    }
+    const openVal = args[0].trim();
+    const closeVal = args[1] ? args[1].trim() : "";
+    const tzVal = args[2] ? args[2].trim() : cfg.timezone || "Europe/Berlin";
+
+    if (!isValidTimeHHMM(openVal) || (closeVal && !isValidTimeHHMM(closeVal))) {
+      return message.reply(
+        "Usage: `!set-schedule <HH:MM> <HH:MM> [Timezone]` (e.g. `!set-schedule 18:00 20:00 Europe/Berlin`) or `!set-schedule off`."
+      );
+    }
+    if (!isValidTimeZone(tzVal)) {
+      return message.reply(`❌ Invalid timezone: \`${tzVal}\`.`);
+    }
+
+    cfg.openTime = openVal;
+    cfg.closeTime = closeVal;
+    cfg.timezone = tzVal;
+    cfg = saveConfig(cfg);
+    await runScheduledCheck();
+    cfg = loadConfig();
+    cfg = await syncSlotsBoard(message.guild, cfg, message.channel);
+    return message.reply(`✅ Schedule set to **${formatScheduleLabel(cfg)}**.`);
+  }
+
+  if (command === "waitlist") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    const mode = (args[0] || "").toLowerCase();
+    let cfg = loadConfig();
+    if (mode === "on" || mode === "enable") {
+      cfg.waitlistEnabled = true;
+    } else if (mode === "off" || mode === "disable") {
+      cfg.waitlistEnabled = false;
+    } else {
+      cfg.waitlistEnabled = !cfg.waitlistEnabled;
+    }
+    cfg = saveConfig(cfg);
+    cfg = await syncSlotsBoard(message.guild, cfg, message.channel);
+    return message.reply(
+      `✅ Waitlist is now **${cfg.waitlistEnabled ? "ENABLED" : "DISABLED"}**.`
+    );
+  }
+
+  if (command === "reset-slots") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    let cfg = loadConfig();
+    cfg.slots = buildEmptySlots(cfg.maxSlots);
+    cfg.waitlist = [];
+    cfg.acceptedCount = 0;
+    cfg.confirmActive = false;
+    cfg.confirmDeadline = 0;
+    cfg = saveConfig(cfg);
+    await syncSlotsBoard(message.guild, cfg, message.channel);
+    return message.reply("✅ All slots and waitlist cleared.");
+  }
+
+  if (command === "open") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    let cfg = loadConfig();
+    cfg.enabled = true;
+    cfg = saveConfig(cfg);
+    await syncSlotsBoard(message.guild, cfg, message.channel);
+    return message.reply(`🟢 Registrations **OPENED** for **${cfg.title}**.`);
+  }
+
+  if (command === "close") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
+    let cfg = loadConfig();
+    cfg.enabled = false;
+    cfg = saveConfig(cfg);
+    await syncSlotsBoard(message.guild, cfg, message.channel);
+    return message.reply(`🔴 Registrations **CLOSED** for **${cfg.title}**.`);
+  }
+
+  if (command === "notify") {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+      return message.reply("You need `Manage Server` permission.");
+    }
     const cfg = loadConfig();
-    return message.channel.send({
-      embeds: [buildConfigEmbed(cfg)],
-      components: buildConfigRows(cfg),
-    });
+    const customMsg =
+      args.join(" ").trim() ||
+      `📢 **${cfg.title}** — Registrations are **${
+        cfg.enabled ? "OPEN" : "CLOSED"
+      }** | Slots: **${cfg.acceptedCount}/${cfg.maxSlots}** | Schedule: **${formatScheduleLabel(
+        cfg
+      )}**`;
+    const targetCh = await resolveChannel(
+      message.guild,
+      cfg.slotsChannelId || cfg.staffChannelId,
+      message.channel
+    );
+    await targetCh.send({ content: customMsg });
+    return message.reply(`✅ Notification sent to ${targetCh}.`);
   }
 
   if (command === "scrim-slots") {
@@ -788,10 +1041,9 @@ client.on("messageCreate", async (message) => {
     }
 
     const cfg = loadConfig();
-    const mentioned = message.mentions.users.first();
-    const targetId = mentioned ? mentioned.id : (args[0] || "").trim();
+    const targetId = extractId(args[0]);
 
-    if (!targetId || !/^\d{17,20}$/.test(targetId)) {
+    if (!targetId) {
       return message.reply(
         "Provide a valid user mention or ID, e.g. `!remove-role 123456789012345678`."
       );
@@ -799,7 +1051,7 @@ client.on("messageCreate", async (message) => {
 
     if (!cfg.roleId) {
       return message.reply(
-        "No Accepted Role ID is configured in `!scrim-setup`."
+        "No scrim role is configured. Use `!set-role <@role or RoleID>` first."
       );
     }
 
@@ -882,142 +1134,6 @@ client.on("interactionCreate", async (interaction) => {
       return;
     }
 
-    if (interaction.customId === "scrim_cfg_modal") {
-      if (
-        !interaction.member.permissions.has(PermissionsBitField.Flags.ManageGuild)
-      ) {
-        return interaction.reply({
-          content: "You do not have permission for this action.",
-          ephemeral: true,
-        });
-      }
-
-      const cfg = loadConfig();
-
-      const modal = new ModalBuilder()
-        .setCustomId("modal_scrim_config")
-        .setTitle("Configure Scrim & Slots");
-
-      const titleInput = new TextInputBuilder()
-        .setCustomId("cfg_title")
-        .setLabel("Scrim Title")
-        .setStyle(TextInputStyle.Short)
-        .setValue(cfg.title || "Scrims")
-        .setRequired(true);
-
-      const slotsInput = new TextInputBuilder()
-        .setCustomId("cfg_slots")
-        .setLabel("Max Slots (1-100, e.g. 24)")
-        .setStyle(TextInputStyle.Short)
-        .setValue(String(cfg.maxSlots || 24))
-        .setRequired(true);
-
-      const roleInput = new TextInputBuilder()
-        .setCustomId("cfg_role_id")
-        .setLabel("Accepted Role ID")
-        .setStyle(TextInputStyle.Short)
-        .setValue(cfg.roleId || "")
-        .setPlaceholder("Paste Role ID (e.g. 123456789012345678)")
-        .setRequired(true);
-
-      const staffChannelInput = new TextInputBuilder()
-        .setCustomId("cfg_staff_channel")
-        .setLabel("Staff Applications Channel ID (optional)")
-        .setStyle(TextInputStyle.Short)
-        .setValue(cfg.staffChannelId || "")
-        .setPlaceholder("Leave empty for current channel")
-        .setRequired(false);
-
-      const slotsChannelInput = new TextInputBuilder()
-        .setCustomId("cfg_slots_channel")
-        .setLabel("Slots List Channel ID (optional)")
-        .setStyle(TextInputStyle.Short)
-        .setValue(cfg.slotsChannelId || "")
-        .setPlaceholder("Leave empty for current channel")
-        .setRequired(false);
-
-      modal.addComponents(
-        new ActionRowBuilder().addComponents(titleInput),
-        new ActionRowBuilder().addComponents(slotsInput),
-        new ActionRowBuilder().addComponents(roleInput),
-        new ActionRowBuilder().addComponents(staffChannelInput),
-        new ActionRowBuilder().addComponents(slotsChannelInput)
-      );
-
-      return interaction.showModal(modal);
-    }
-
-    if (interaction.customId === "scrim_schedule_modal") {
-      if (
-        !interaction.member.permissions.has(PermissionsBitField.Flags.ManageGuild)
-      ) {
-        return interaction.reply({
-          content: "You do not have permission for this action.",
-          ephemeral: true,
-        });
-      }
-
-      const cfg = loadConfig();
-
-      const modal = new ModalBuilder()
-        .setCustomId("modal_scrim_schedule")
-        .setTitle("Schedule Registrations (HH:MM)");
-
-      const openInput = new TextInputBuilder()
-        .setCustomId("sched_open")
-        .setLabel("Open Time (HH:MM, e.g. 18:00, empty=none)")
-        .setStyle(TextInputStyle.Short)
-        .setValue(cfg.openTime || "")
-        .setPlaceholder("18:00")
-        .setRequired(false);
-
-      const closeInput = new TextInputBuilder()
-        .setCustomId("sched_close")
-        .setLabel("Close Time (HH:MM, e.g. 20:00, empty=none)")
-        .setStyle(TextInputStyle.Short)
-        .setValue(cfg.closeTime || "")
-        .setPlaceholder("20:00")
-        .setRequired(false);
-
-      const tzInput = new TextInputBuilder()
-        .setCustomId("sched_tz")
-        .setLabel("Timezone (e.g. Europe/Berlin, UTC)")
-        .setStyle(TextInputStyle.Short)
-        .setValue(cfg.timezone || "Europe/Berlin")
-        .setPlaceholder("Europe/Berlin")
-        .setRequired(true);
-
-      modal.addComponents(
-        new ActionRowBuilder().addComponents(openInput),
-        new ActionRowBuilder().addComponents(closeInput),
-        new ActionRowBuilder().addComponents(tzInput)
-      );
-
-      return interaction.showModal(modal);
-    }
-
-    if (interaction.customId === "scrim_start_confirm") {
-      if (
-        !interaction.member.permissions.has(PermissionsBitField.Flags.ManageGuild)
-      ) {
-        return interaction.reply({
-          content: "You do not have permission for this action.",
-          ephemeral: true,
-        });
-      }
-
-      const cfg = await startConfirmationPhase(
-        interaction.guild,
-        interaction.channel,
-        15
-      );
-      await interaction.update({
-        embeds: [buildConfigEmbed(cfg)],
-        components: buildConfigRows(cfg),
-      });
-      return;
-    }
-
     if (interaction.customId === "slot_confirm_yes") {
       let cfg = loadConfig();
       const slot = cfg.slots.find((s) => s.userId === interaction.user.id);
@@ -1072,97 +1188,6 @@ client.on("interactionCreate", async (interaction) => {
       });
     }
 
-    if (interaction.customId === "scrim_toggle") {
-      if (
-        !interaction.member.permissions.has(PermissionsBitField.Flags.ManageGuild)
-      ) {
-        return interaction.reply({
-          content: "You do not have permission for this action.",
-          ephemeral: true,
-        });
-      }
-
-      const cfg = loadConfig();
-      cfg.enabled = !cfg.enabled;
-      const saved = saveConfig(cfg);
-
-      await interaction.update({
-        embeds: [buildConfigEmbed(saved)],
-        components: buildConfigRows(saved),
-      });
-      return;
-    }
-
-    if (interaction.customId === "scrim_waitlist_toggle") {
-      if (
-        !interaction.member.permissions.has(PermissionsBitField.Flags.ManageGuild)
-      ) {
-        return interaction.reply({
-          content: "You do not have permission for this action.",
-          ephemeral: true,
-        });
-      }
-
-      let cfg = loadConfig();
-      cfg.waitlistEnabled = !cfg.waitlistEnabled;
-      cfg = saveConfig(cfg);
-      cfg = await syncSlotsBoard(interaction.guild, cfg, interaction.channel);
-
-      await interaction.update({
-        embeds: [buildConfigEmbed(cfg)],
-        components: buildConfigRows(cfg),
-      });
-      return;
-    }
-
-    if (interaction.customId === "scrim_reset_slots") {
-      if (
-        !interaction.member.permissions.has(PermissionsBitField.Flags.ManageGuild)
-      ) {
-        return interaction.reply({
-          content: "You do not have permission for this action.",
-          ephemeral: true,
-        });
-      }
-
-      let cfg = loadConfig();
-      cfg.slots = buildEmptySlots(cfg.maxSlots);
-      cfg.waitlist = [];
-      cfg.acceptedCount = 0;
-      cfg.confirmActive = false;
-      cfg.confirmDeadline = 0;
-      cfg = saveConfig(cfg);
-
-      await syncSlotsBoard(interaction.guild, cfg, interaction.channel);
-
-      await interaction.update({
-        embeds: [buildConfigEmbed(cfg)],
-        components: buildConfigRows(cfg),
-      });
-      return;
-    }
-
-    if (interaction.customId === "scrim_post_slots_board") {
-      if (
-        !interaction.member.permissions.has(PermissionsBitField.Flags.ManageGuild)
-      ) {
-        return interaction.reply({
-          content: "You do not have permission for this action.",
-          ephemeral: true,
-        });
-      }
-
-      let cfg = loadConfig();
-      cfg.slotsMessageId = "";
-      cfg = saveConfig(cfg);
-      cfg = await syncSlotsBoard(interaction.guild, cfg, interaction.channel);
-
-      return interaction.reply({
-        content: "✅ Slots & waitlist list published/updated.",
-        ephemeral: true,
-      });
-    }
-
     if (
       interaction.customId.startsWith("scrim_accept_") ||
       interaction.customId.startsWith("scrim_deny_")
@@ -1189,14 +1214,10 @@ client.on("interactionCreate", async (interaction) => {
         .catch(() => null);
 
       if (!isAccept) {
-        const deniedEmbed = EmbedBuilder.from(interaction.message.embeds[0])
-          .setColor(0xef4444)
-          .addFields({
-            name: "Decision",
-            value: `❌ Denied by ${interaction.user}`,
-          });
-
-        return interaction.update({ embeds: [deniedEmbed], components: [] });
+        return interaction.update({
+          content: `${interaction.message.content}\n❌ **Denied** by ${interaction.user}`,
+          components: [],
+        });
       }
 
       const teamTag = decodeURIComponent(encodedTag || "").trim();
@@ -1219,14 +1240,10 @@ client.on("interactionCreate", async (interaction) => {
         cfg = await syncSlotsBoard(interaction.guild, cfg, interaction.channel);
 
         const wlPos = cfg.waitlist.length;
-        const wlEmbed = EmbedBuilder.from(interaction.message.embeds[0])
-          .setColor(0x3b82f6)
-          .addFields({
-            name: "Decision",
-            value: `📋 Added to **Waitlist #${wlPos}** by ${interaction.user}`,
-          });
-
-        await interaction.update({ embeds: [wlEmbed], components: [] });
+        await interaction.update({
+          content: `${interaction.message.content}\n📋 **Added to Waitlist #${wlPos}** by ${interaction.user}`,
+          components: [],
+        });
 
         if (member) {
           await member
@@ -1243,7 +1260,7 @@ client.on("interactionCreate", async (interaction) => {
         const role = interaction.guild.roles.cache.get(cfg.roleId);
         if (!role) {
           return interaction.reply({
-            content: `Role with ID \`${cfg.roleId}\` was not found in this server. Check \`!scrim-setup\`.`,
+            content: `Role with ID \`${cfg.roleId}\` was not found in this server. Use \`!set-role <@role or RoleID>\`.`,
             ephemeral: true,
           });
         }
@@ -1275,14 +1292,10 @@ client.on("interactionCreate", async (interaction) => {
       cfg = await syncSlotsBoard(interaction.guild, cfg, interaction.channel);
 
       const slotEmoji = getSlotEmoji(freeSlot.slot);
-      const acceptedEmbed = EmbedBuilder.from(interaction.message.embeds[0])
-        .setColor(0x10b981)
-        .addFields({
-          name: "Decision",
-          value: `✅ Accepted by ${interaction.user} — Slot **${slotEmoji} (#${freeSlot.slot})** (${roleStatus}) — **${cfg.acceptedCount}/${cfg.maxSlots}**`,
-        });
-
-      await interaction.update({ embeds: [acceptedEmbed], components: [] });
+      await interaction.update({
+        content: `${interaction.message.content}\n✅ **Accepted** by ${interaction.user} — Slot **${slotEmoji} (#${freeSlot.slot})** (${roleStatus}) — **${cfg.acceptedCount}/${cfg.maxSlots}**`,
+        components: [],
+      });
 
       if (member) {
         await member
@@ -1292,123 +1305,6 @@ client.on("interactionCreate", async (interaction) => {
           .catch(() => {});
       }
       return;
-    }
-  }
-
-  if (interaction.isModalSubmit()) {
-    if (interaction.customId === "modal_scrim_config") {
-      const title = interaction.fields.getTextInputValue("cfg_title").trim();
-      const slotsRaw = parseInt(
-        interaction.fields.getTextInputValue("cfg_slots").trim(),
-        10
-      );
-      const roleId = interaction.fields.getTextInputValue("cfg_role_id").trim();
-      const staffChannelId = interaction.fields
-        .getTextInputValue("cfg_staff_channel")
-        .trim();
-      const slotsChannelId = interaction.fields
-        .getTextInputValue("cfg_slots_channel")
-        .trim();
-
-      if (isNaN(slotsRaw) || slotsRaw < 1 || slotsRaw > 100) {
-        return interaction.reply({
-          content: "Max slots must be between **1** and **100**.",
-          ephemeral: true,
-        });
-      }
-
-      let cfg = loadConfig();
-      const oldMax = cfg.maxSlots;
-      cfg.title = title || "Scrims";
-      cfg.maxSlots = slotsRaw;
-      cfg.roleId = roleId;
-      cfg.staffChannelId = staffChannelId;
-      cfg.slotsChannelId = slotsChannelId;
-
-      if (slotsRaw > oldMax) {
-        for (let i = oldMax + 1; i <= slotsRaw; i++) {
-          cfg.slots.push({
-            slot: i,
-            team: "",
-            tag: "",
-            userId: "",
-            confirmed: false,
-          });
-        }
-      } else if (slotsRaw < oldMax) {
-        cfg.slots = cfg.slots.slice(0, slotsRaw);
-      }
-
-      cfg = saveConfig(cfg);
-      cfg = await syncSlotsBoard(interaction.guild, cfg, interaction.channel);
-
-      if (interaction.message) {
-        await interaction.message
-          .edit({
-            embeds: [buildConfigEmbed(cfg)],
-            components: buildConfigRows(cfg),
-          })
-          .catch(() => {});
-      }
-
-      return interaction.reply({
-        content: "✅ Scrim configuration and plain-text slots list saved!",
-        ephemeral: true,
-      });
-    }
-
-    if (interaction.customId === "modal_scrim_schedule") {
-      const openVal = interaction.fields.getTextInputValue("sched_open").trim();
-      const closeVal = interaction.fields.getTextInputValue("sched_close").trim();
-      const tzVal = interaction.fields.getTextInputValue("sched_tz").trim();
-
-      if (openVal && !isValidTimeHHMM(openVal)) {
-        return interaction.reply({
-          content:
-            "Invalid Open Time format. Use **HH:MM** (e.g. `18:00`) or leave empty.",
-          ephemeral: true,
-        });
-      }
-
-      if (closeVal && !isValidTimeHHMM(closeVal)) {
-        return interaction.reply({
-          content:
-            "Invalid Close Time format. Use **HH:MM** (e.g. `20:00`) or leave empty.",
-          ephemeral: true,
-        });
-      }
-
-      if (!isValidTimeZone(tzVal)) {
-        return interaction.reply({
-          content:
-            "Invalid Timezone. Use a valid IANA timezone like `Europe/Berlin` or `UTC`.",
-          ephemeral: true,
-        });
-      }
-
-      let cfg = loadConfig();
-      cfg.openTime = openVal;
-      cfg.closeTime = closeVal;
-      cfg.timezone = tzVal;
-      cfg = saveConfig(cfg);
-
-      await runScheduledCheck();
-      cfg = loadConfig();
-      cfg = await syncSlotsBoard(interaction.guild, cfg, interaction.channel);
-
-      if (interaction.message) {
-        await interaction.message
-          .edit({
-            embeds: [buildConfigEmbed(cfg)],
-            components: buildConfigRows(cfg),
-          })
-          .catch(() => {});
-      }
-
-      return interaction.reply({
-        content: `✅ Schedule updated: **${formatScheduleLabel(cfg)}**.`,
-        ephemeral: true,
-      });
     }
   }
 });
