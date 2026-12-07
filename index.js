@@ -24,6 +24,13 @@ try {
   CanvasLib = null;
 }
 
+let MongoClient = null;
+try {
+  ({ MongoClient } = require("mongodb"));
+} catch {
+  MongoClient = null;
+}
+
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
@@ -37,6 +44,11 @@ const client = new Client({
 const PREFIX = "!";
 const CONFIG_PATH = path.join(__dirname, "scrim-config.json");
 const TEMPLATE_PATH = path.join(__dirname, "template.png");
+
+const MONGODB_URI = (process.env.MONGODB_URI || "").trim();
+const MONGODB_DB = (process.env.MONGODB_DB || "etr_scrim_bot").trim();
+let mongoCollection = null;
+let cachedConfig = null;
 
 const CIRCLED_NUMBERS = [
   "①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩",
@@ -184,13 +196,6 @@ function getSlotEmoji(num, cfg = null, isVipSlot = false, guild = null) {
 function getWaitlistReactionEmoji(cfg) {
   if (cfg?.waitlistEmoji && cfg.waitlistEmoji.trim()) {
     return extractEmojiNameForReaction(cfg.waitlistEmoji);
-  }
-  return DEFAULT_WAITLIST_REACTION;
-}
-
-function getWaitlistDisplayEmoji(cfg, guild = null) {
-  if (cfg?.waitlistEmoji && cfg.waitlistEmoji.trim()) {
-    return normalizeCustomEmojiToken(cfg.waitlistEmoji, guild);
   }
   return DEFAULT_WAITLIST_REACTION;
 }
@@ -474,7 +479,7 @@ function normalizeConfig(raw) {
   };
 }
 
-function loadConfig() {
+function loadConfigLocalOnly() {
   if (!fs.existsSync(CONFIG_PATH)) {
     const def = normalizeConfig({});
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(def, null, 2));
@@ -486,9 +491,57 @@ function loadConfig() {
   return normalized;
 }
 
-function saveConfig(cfg) {
+function saveConfigLocalOnly(cfg) {
   const normalized = normalizeConfig(cfg);
   fs.writeFileSync(CONFIG_PATH, JSON.stringify(normalized, null, 2));
+  return normalized;
+}
+
+async function initMongoPersistence() {
+  if (!MONGODB_URI || !MongoClient) return;
+  try {
+    const mongoClient = new MongoClient(MONGODB_URI);
+    await mongoClient.connect();
+    const db = mongoClient.db(MONGODB_DB);
+    mongoCollection = db.collection("scrim_config");
+
+    const doc = await mongoCollection.findOne({ _id: "active_scrim" });
+    if (doc && doc.config) {
+      cachedConfig = saveConfigLocalOnly(doc.config);
+    } else {
+      cachedConfig = loadConfigLocalOnly();
+      await mongoCollection.updateOne(
+        { _id: "active_scrim" },
+        { $set: { _id: "active_scrim", config: cachedConfig } },
+        { upsert: true }
+      );
+    }
+    console.log("Connected to MongoDB for scrim persistence.");
+  } catch (err) {
+    console.error("MongoDB init error (using local file fallback):", err);
+  }
+}
+
+function loadConfig() {
+  if (cachedConfig) {
+    return normalizeConfig(cachedConfig);
+  }
+  cachedConfig = loadConfigLocalOnly();
+  return normalizeConfig(cachedConfig);
+}
+
+function saveConfig(cfg) {
+  const normalized = saveConfigLocalOnly(cfg);
+  cachedConfig = normalized;
+  if (mongoCollection) {
+    mongoCollection
+      .updateOne(
+        { _id: "active_scrim" },
+        { $set: { _id: "active_scrim", config: normalized } },
+        { upsert: true }
+      )
+      .catch((err) => console.error("MongoDB save error:", err));
+  }
   return normalized;
 }
 
@@ -1329,7 +1382,8 @@ async function saveTemplateFromAttachment(attachment) {
   fs.writeFileSync(TEMPLATE_PATH, Buffer.from(arrayBuf));
 }
 
-client.once("ready", () => {
+client.once("ready", async () => {
+  await initMongoPersistence();
   loadConfig();
   runScheduledCheck().catch(() => {});
   expireUnconfirmedSlots().catch(() => {});
@@ -2640,6 +2694,14 @@ client.on("messageCreate", async (message) => {
   }
 });
 
+process.on("unhandledRejection", (err) => {
+  console.error("Unhandled Rejection:", err);
+});
+
+process.on("uncaughtException", (err) => {
+  console.error("Uncaught Exception:", err);
+});
+
 http
   .createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
@@ -2654,4 +2716,8 @@ if (!process.env.DISCORD_TOKEN) {
   process.exit(1);
 }
 
-client.login(process.env.DISCORD_TOKEN);
+console.log("Attempting Discord login...");
+client.login(process.env.DISCORD_TOKEN).catch((err) => {
+  console.error("Discord login failed:", err);
+  process.exit(1);
+});
