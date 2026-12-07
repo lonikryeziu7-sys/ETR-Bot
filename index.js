@@ -63,6 +63,7 @@ const REFRESH_EMOJI = "🔄";
 const CONFIRM_YES_EMOJIS = new Set(["✔️", "✔", "✅"]);
 const CONFIRM_NO_EMOJIS = new Set(["✖️", "✖", "❌"]);
 const DEFAULT_ACCEPT_REACTION = "✅";
+const DEFAULT_WAITLIST_REACTION = "📋";
 const DEFAULT_YES_REACTION = "✔️";
 const DEFAULT_NO_REACTION = "✖️";
 
@@ -184,14 +185,30 @@ function getWaitlistReactionEmoji(cfg) {
   if (cfg?.waitlistEmoji && cfg.waitlistEmoji.trim()) {
     return extractEmojiNameForReaction(cfg.waitlistEmoji);
   }
-  return "📋";
+  return DEFAULT_WAITLIST_REACTION;
 }
 
 function getWaitlistDisplayEmoji(cfg, guild = null) {
   if (cfg?.waitlistEmoji && cfg.waitlistEmoji.trim()) {
     return normalizeCustomEmojiToken(cfg.waitlistEmoji, guild);
   }
-  return "📋";
+  return DEFAULT_WAITLIST_REACTION;
+}
+
+async function reactStatusOnRegisterMessage(message, cfg, type) {
+  if (type === "waitlist") {
+    const wlRx = getWaitlistReactionEmoji(cfg);
+    await message.react(wlRx).catch(async () => {
+      await message.react(DEFAULT_WAITLIST_REACTION).catch(() => {});
+    });
+    return;
+  }
+
+  const acceptRx =
+    extractEmojiNameForReaction(cfg.acceptEmoji) || DEFAULT_ACCEPT_REACTION;
+  await message.react(acceptRx).catch(async () => {
+    await message.react(DEFAULT_ACCEPT_REACTION).catch(() => {});
+  });
 }
 
 function buildEmptySlots(maxSlots, startSlot = 1, vipSize = 0) {
@@ -620,13 +637,6 @@ function buildSlotsPlainMessage(cfg, guild = null) {
   return lines.join("\n").slice(0, 2000);
 }
 
-async function applyWaitlistReactionToMessage(msg, cfg) {
-  const rxEmoji = getWaitlistReactionEmoji(cfg);
-  await msg.react(rxEmoji).catch(async () => {
-    await msg.react("📋").catch(() => {});
-  });
-}
-
 async function syncWaitlistChannel(guild, cfg, fallbackChannel = null) {
   if (!cfg.waitlistEnabled) return cfg;
   const wlChannel = await resolveChannel(
@@ -636,13 +646,9 @@ async function syncWaitlistChannel(guild, cfg, fallbackChannel = null) {
   );
   if (!wlChannel || !cfg.waitlistChannelId) return cfg;
 
-  const badge = getWaitlistDisplayEmoji(cfg, guild);
   const intro = renderCustomTemplate(cfg.waitlistOpenMsg, cfg);
   const content = (
-    `${intro ? `${intro}\n\n` : ""}${formatWaitlistLines(cfg)}\n\n` +
-    (cfg.waitlistOpen
-      ? `React with ${badge} to join or leave the waitlist.`
-      : `🔴 Waitlist is currently closed.`)
+    `${intro ? `${intro}\n\n` : ""}${formatWaitlistLines(cfg)}`
   ).slice(0, 2000);
 
   if (cfg.waitlistMessageId) {
@@ -651,20 +657,13 @@ async function syncWaitlistChannel(guild, cfg, fallbackChannel = null) {
       .catch(() => null);
     if (existingMsg) {
       await existingMsg.edit({ content, embeds: [] }).catch(() => {});
-      if (cfg.waitlistOpen) {
-        await applyWaitlistReactionToMessage(existingMsg, cfg);
-      }
       return cfg;
     }
   }
 
   const sent = await wlChannel.send({ content });
   cfg.waitlistMessageId = sent.id;
-  cfg = saveConfig(cfg);
-  if (cfg.waitlistOpen) {
-    await applyWaitlistReactionToMessage(sent, cfg);
-  }
-  return cfg;
+  return saveConfig(cfg);
 }
 
 async function syncSlotsBoard(guild, cfg, fallbackChannel = null) {
@@ -806,7 +805,7 @@ function buildReactionConfigEmbed(cfg, view = "main") {
           `2️⃣ **Slot Confirm Emoji:** ${cfg.confirmEmoji || DEFAULT_YES_REACTION}\n` +
           `3️⃣ **Slot Unconfirm Emoji:** ${cfg.unconfirmEmoji || DEFAULT_NO_REACTION}\n` +
           `4️⃣ **VIP Slot Emoji:** ${cfg.vipEmoji || "👑"}\n` +
-          `5️⃣ **Waitlist Reaction Emoji:** ${cfg.waitlistEmoji || "📋"}\n` +
+          `5️⃣ **Waitlist Reaction Emoji:** ${cfg.waitlistEmoji || DEFAULT_WAITLIST_REACTION}\n` +
           `6️⃣ **Results Font Color:** \`${cfg.resultFontColor}\`\n\n` +
           `◀️ **Back to Management** • 🔄 **Refresh**`
       )
@@ -855,7 +854,7 @@ function buildReactionConfigEmbed(cfg, view = "main") {
         `4️⃣ **Schedule (${cfg.timezone})** — \`${formatScheduleLabel(cfg)}\`\n` +
         `5️⃣ **Messages** — Open/Close texts for Reg, Confirm & Waitlist\n` +
         `6️⃣ **Waitlist** — \`${cfg.waitlistEnabled ? `ON (${cfg.waitlist.length})` : "OFF"}\`\n` +
-        `7️⃣ **Emojis & Results** — Accept (${cfg.acceptEmoji || DEFAULT_ACCEPT_REACTION}), Confirm, VIP, Waitlist, Template (\`${templateStatus}\`)\n` +
+        `7️⃣ **Emojis & Results** — Accept (${cfg.acceptEmoji || DEFAULT_ACCEPT_REACTION}), Waitlist (${cfg.waitlistEmoji || DEFAULT_WAITLIST_REACTION}), Confirm, VIP, Template (\`${templateStatus}\`)\n` +
         `8️⃣ **Waitlist Role** — ${cfg.waitlistRoleId ? `<@&${cfg.waitlistRoleId}>` : "Not set"}\n` +
         `9️⃣ **Reset Slots** — Clear all claimed slots & waitlist\n` +
         `🔟 **Publish / Sync Boards** — Post or update slots & waitlist`
@@ -1356,7 +1355,7 @@ client.on("messageReactionAdd", async (reaction, user) => {
   const emoji = reaction.emoji.id || reaction.emoji.name;
   let cfg = loadConfig();
 
-  // 1) Staff reaction to accept a %register message (silent: only role + slot + reaction)
+  // 1) Staff reaction to accept a %register message (silent: role + slot/waitlist + reaction)
   if (
     msg.content &&
     msg.content.trimStart().toLowerCase().startsWith("%register") &&
@@ -1395,52 +1394,16 @@ client.on("messageReactionAdd", async (reaction, user) => {
 
     if (!result.ok) {
       await reaction.users.remove(user.id).catch(() => {});
-    }
-    return;
-  }
-
-  // 2) Waitlist reaction join/leave
-  const waitlistRx = getWaitlistReactionEmoji(cfg);
-  if (
-    cfg.waitlistEnabled &&
-    cfg.waitlistOpen &&
-    msg.id === cfg.waitlistMessageId &&
-    emoji === waitlistRx
-  ) {
-    await reaction.users.remove(user.id).catch(() => {});
-
-    const existingIdx = cfg.waitlist.findIndex((w) => w.userId === user.id);
-    if (existingIdx !== -1) {
-      cfg.waitlist.splice(existingIdx, 1);
-      await setRoleStateForUser(msg.guild, user.id, cfg.waitlistRoleId, false);
-      cfg = saveConfig(cfg);
-      cfg = await syncWaitlistChannel(msg.guild, cfg);
-      const notice = await msg.channel.send(
-        `➖ <@${user.id}> left the **Waitlist**.`
-      );
-      setTimeout(() => notice.delete().catch(() => {}), 4000);
       return;
     }
 
-    const member = await msg.guild.members.fetch(user.id).catch(() => null);
-    const displayName = member?.displayName || user.username;
-    cfg.waitlist.push({
-      team: displayName,
-      tag: "",
-      userId: user.id,
-    });
-    await transitionUserToWaitlist(msg.guild, cfg, user.id);
-    cfg = saveConfig(cfg);
-    cfg = await syncWaitlistChannel(msg.guild, cfg);
-
-    const notice = await msg.channel.send(
-      `📋 <@${user.id}> added to **Waitlist #${cfg.waitlist.length}**!`
-    );
-    setTimeout(() => notice.delete().catch(() => {}), 4000);
+    if (result.type === "waitlist") {
+      await reactStatusOnRegisterMessage(msg, result.cfg, "waitlist");
+    }
     return;
   }
 
-  // 3) Slot confirmation / unconfirmation reactions
+  // 2) Slot confirmation / unconfirmation reactions
   const isConfirmAction = isConfirmReactionEmoji(emoji, cfg);
   const isUnconfirmAction = isUnconfirmReactionEmoji(emoji, cfg);
 
@@ -1490,7 +1453,7 @@ client.on("messageReactionAdd", async (reaction, user) => {
     }
   }
 
-  // 4) Management Panel (!init / !config)
+  // 3) Management Panel (!init / !config)
   const view = menuViewByMessage.get(msg.id);
   if (!view) return;
 
@@ -1819,9 +1782,7 @@ client.on("messageReactionAdd", async (reaction, user) => {
         async (val) => {
           cfg = loadConfig();
           cfg.waitlistEmoji = normalizeCustomEmojiToken(val, msg.guild);
-          cfg.waitlistMessageId = "";
           cfg = saveConfig(cfg);
-          await syncWaitlistChannel(msg.guild, cfg, msg.channel);
           await renderReactionConfigMessage(msg, "emojis");
           return `📋 Waitlist Reaction Emoji set to ${cfg.waitlistEmoji}.`;
         }
@@ -1991,11 +1952,7 @@ client.on("messageCreate", async (message) => {
     }
 
     if (!cfg.automateSlots) {
-      const acceptRx =
-        extractEmojiNameForReaction(cfg.acceptEmoji) || DEFAULT_ACCEPT_REACTION;
-      await message.react(acceptRx).catch(async () => {
-        await message.react(DEFAULT_ACCEPT_REACTION).catch(() => {});
-      });
+      await reactStatusOnRegisterMessage(message, cfg, "slot");
       return;
     }
 
@@ -2007,13 +1964,17 @@ client.on("messageCreate", async (message) => {
       return;
     }
 
-    await assignTeamToSlot(message.guild, cfg, {
+    const result = await assignTeamToSlot(message.guild, cfg, {
       teamName: parsed.teamName,
       teamTag: parsed.teamTag,
       userId: parsed.managerId,
       targetSlotNum: null,
       forceVip: false,
     });
+
+    if (result.ok) {
+      await reactStatusOnRegisterMessage(message, result.cfg, result.type);
+    }
     return;
   }
 
@@ -2130,9 +2091,7 @@ client.on("messageCreate", async (message) => {
     const formatted = normalizeCustomEmojiToken(rawEmoji, message.guild);
     let cfg = loadConfig();
     cfg.waitlistEmoji = formatted;
-    cfg.waitlistMessageId = "";
     cfg = saveConfig(cfg);
-    cfg = await syncWaitlistChannel(message.guild, cfg, message.channel);
     return message.reply(`📋 Waitlist reaction emoji set to ${formatted}.`);
   }
 
