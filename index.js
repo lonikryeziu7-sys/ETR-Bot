@@ -774,7 +774,7 @@ function buildReactionConfigEmbed(cfg, view = "main") {
           `3️⃣ **Lobby Size:** \`${cfg.maxSlots}\`\n` +
           `4️⃣ **VIP Size:** \`${cfg.vipSize}\`\n` +
           `5️⃣ **Start Slot:** \`${cfg.startSlot}\`\n` +
-          `6️⃣ **Accept Mode:** \`Staff Reaction (${cfg.acceptEmoji || DEFAULT_ACCEPT_REACTION})\`\n` +
+          `6️⃣ **Auto-Accept %register:** \`${cfg.automateSlots ? "YES (Auto)" : `NO (Reaction ${cfg.acceptEmoji || DEFAULT_ACCEPT_REACTION})`}\`\n` +
           `7️⃣ **Disable VIP Emoji (Slot):** \`${cfg.disableVipEmoji ? "YES" : "NO"}\`\n\n` +
           `◀️ **Back to Management** • 🔄 **Refresh**`
       )
@@ -849,7 +849,7 @@ function buildReactionConfigEmbed(cfg, view = "main") {
     .setDescription(
       "*(React with number emoji to configure)*\n\n" +
         `0️⃣ **Registration Status:** \`${cfg.enabled ? "ON" : "OFF"}\`\n` +
-        `1️⃣ **General** — Scrim ID, Name, Lobby Size (\`${cfg.maxSlots}\`), VIP (\`${cfg.vipSize}\`)\n` +
+        `1️⃣ **General** — Scrim ID, Name, Lobby Size (\`${cfg.maxSlots}\`), VIP (\`${cfg.vipSize}\`), Auto-Accept (\`${cfg.automateSlots ? "YES" : "NO"}\`)\n` +
         `2️⃣ **Accepted Role** — ${cfg.roleId ? `<@&${cfg.roleId}>` : "Not set"}\n` +
         `3️⃣ **Channels** — Reg, Slots, Confirm, Waitlist, Results, Staff\n` +
         `4️⃣ **Schedule (${cfg.timezone})** — \`${formatScheduleLabel(cfg)}\`\n` +
@@ -1990,10 +1990,29 @@ client.on("messageCreate", async (message) => {
       return;
     }
 
-    const acceptRx =
-      extractEmojiNameForReaction(cfg.acceptEmoji) || DEFAULT_ACCEPT_REACTION;
-    await message.react(acceptRx).catch(async () => {
-      await message.react(DEFAULT_ACCEPT_REACTION).catch(() => {});
+    if (!cfg.automateSlots) {
+      const acceptRx =
+        extractEmojiNameForReaction(cfg.acceptEmoji) || DEFAULT_ACCEPT_REACTION;
+      await message.react(acceptRx).catch(async () => {
+        await message.react(DEFAULT_ACCEPT_REACTION).catch(() => {});
+      });
+      return;
+    }
+
+    const alreadyInSlot = cfg.slots.find((s) => s.userId === parsed.managerId);
+    const alreadyInWaitlist = cfg.waitlist.find(
+      (w) => w.userId === parsed.managerId
+    );
+    if (alreadyInSlot || alreadyInWaitlist) {
+      return;
+    }
+
+    await assignTeamToSlot(message.guild, cfg, {
+      teamName: parsed.teamName,
+      teamTag: parsed.teamTag,
+      userId: parsed.managerId,
+      targetSlotNum: null,
+      forceVip: false,
     });
     return;
   }
